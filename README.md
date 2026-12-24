@@ -120,8 +120,8 @@ Example provider config:
         "baseURL": "http://localhost:5001/v1"
       },
       "models": {
-        "gemini-2.5-flash": {
-          "name": "Gemini 2.5 Flash"
+        "gpt-4o-mini": {
+          "name": "GPT-4o mini"
         }
       }
     }
@@ -161,8 +161,14 @@ JSON, this gateway does not give you that.
 - Generated images come back as the addresses 1min.ai returns. `b64_json` is
   not supported, even when `response_format` asks for it.
 - Tool calls are recognised in the text of the answer; see Tool Calling below.
-- The gateway waits up to three minutes for 1min.ai to send data. It does not
-  poll for an answer that is still being processed after that.
+- A chat answer that is not streamed must be ready within about 90 seconds.
+  After that 1min.ai returns an unfinished record, keeps writing the answer and
+  charges it as usual. The gateway does not fetch the answer later, so you do
+  not get it. Do not send the request again: it can be charged twice. 1min.ai
+  documents this limit only for chats that are not streamed, so use
+  `"stream": true` for long answers.
+- The gateway itself gives up when 1min.ai sends nothing for three minutes. The
+  request may be charged all the same.
 - There are no other endpoints: no embeddings, audio, files, Responses API or
   legacy completions.
 
