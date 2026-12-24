@@ -353,6 +353,28 @@ def _rewind_files(kwargs: dict[str, Any], quiet: bool = False) -> bool:
     return True
 
 
+def _send_upstream(url: str, **kwargs: Any) -> requests.Response:
+    """Send a request once, and keep an error status whose body breaks off.
+
+    The library reads the whole body before it returns, so a body that cannot
+    be read would hide a status that was already received. The body of a
+    success is read here instead; that of an error is left to
+    ``upstream_error``, which can do without it.
+
+    Args:
+        url: The upstream URL.
+        **kwargs: Passed to the session.
+
+    Returns:
+        requests.Response: The response.
+    """
+    streamed = kwargs.pop("stream", False)
+    response = get_session().post(url, stream=True, **kwargs)
+    if response.status_code == 200 and not streamed:
+        _ = response.content
+    return response
+
+
 def post_upstream(label: str, url: str, **kwargs: Any) -> requests.Response:
     """Send a request to the upstream, retrying one the upstream declined.
 
@@ -369,7 +391,7 @@ def post_upstream(label: str, url: str, **kwargs: Any) -> requests.Response:
         requests.Response: The response of the last attempt.
     """
     _rewind_files(kwargs, quiet=True)
-    response = get_session().post(url, **kwargs)
+    response = _send_upstream(url, **kwargs)
     for attempt in range(config.MAX_UPSTREAM_RETRIES):
         if response.status_code not in RETRY_STATUS_CODES:
             break
@@ -388,7 +410,7 @@ def post_upstream(label: str, url: str, **kwargs: Any) -> requests.Response:
         )
         time.sleep(delay)
         try:
-            sent_again = get_session().post(url, **kwargs)
+            sent_again = _send_upstream(url, **kwargs)
         except requests.RequestException as exc:
             # The upstream may have handled the request, so the decline is a
             # better answer than a broken connection.
@@ -1429,7 +1451,9 @@ def response_json(response: requests.Response) -> dict[str, Any] | None:
     """
     try:
         data = response.json()
-    except ValueError:
+    except (ValueError, requests.RequestException):
+        # The second is a body that broke off. Only the body of an error is
+        # still unread here, and its status says enough.
         return None
     return data if isinstance(data, dict) else None
 

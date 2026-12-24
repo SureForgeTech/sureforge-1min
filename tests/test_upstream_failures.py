@@ -153,6 +153,19 @@ def image(**extra: Any) -> Any:
     )
 
 
+def send_quickly(monkeypatch: Any) -> None:
+    """Shorten the timeout of the requests to the stand-in."""
+    session = server.get_session()
+    send = session.send
+
+    def quick(prepared: Any, **kwargs: Any) -> Any:
+        if prepared.method == "POST":
+            kwargs["timeout"] = 0.2
+        return send(prepared, **kwargs)
+
+    monkeypatch.setattr(session, "send", quick)
+
+
 def frames(response: Any) -> list[Any]:
     lines = response.get_data(as_text=True).split("\n\n")
     data = [line[len("data: ") :] for line in lines if line]
@@ -345,15 +358,7 @@ def test_a_dropped_connection_is_a_bad_gateway(upstream, call):
 
 @pytest.mark.parametrize("call", [chat, lambda: chat(stream=True), image])
 def test_a_timeout_is_a_gateway_timeout(upstream, call, monkeypatch):
-    session = server.get_session()
-    send = session.send
-
-    def send_quickly(prepared: Any, **kwargs: Any) -> Any:
-        if prepared.method == "POST":
-            kwargs["timeout"] = 0.2
-        return send(prepared, **kwargs)
-
-    monkeypatch.setattr(session, "send", send_quickly)
+    send_quickly(monkeypatch)
     upstream.answer("")
     upstream.hangs = True
     assert_error(call(), 504, "upstream_timeout")
@@ -363,6 +368,56 @@ def test_a_timeout_is_a_gateway_timeout(upstream, call, monkeypatch):
 @pytest.mark.parametrize("call", [chat, image])
 def test_a_malformed_model_is_refused(upstream, call, model):
     assert_error(call(model=model), 400, "invalid_model")
+
+
+@pytest.mark.parametrize("call", [chat, lambda: chat(stream=True), image])
+@pytest.mark.parametrize("broken", ["dropped", "timeout"])
+@pytest.mark.parametrize(
+    "status,expected,code",
+    [
+        (400, 400, None),
+        (401, 401, "invalid_api_key"),
+        (402, 402, None),
+        (403, 401, "invalid_api_key"),
+        (422, 422, None),
+        (429, 429, "rate_limit_exceeded"),
+        (500, 500, "upstream_error"),
+        (503, 503, "upstream_error"),
+    ],
+)
+def test_a_status_whose_body_cannot_be_read_is_kept(
+    upstream, call, broken, status, expected, code, monkeypatch
+):
+    upstream.answer('{"error": ', status, "application/json")
+    if broken == "dropped":
+        upstream.drop_after_body = True
+    else:
+        send_quickly(monkeypatch)
+        upstream.hangs = True
+    response = call()
+    assert_error(response, expected, code)
+    # A decline stays a decline; anything else may have been charged.
+    declined = status in {429, 503}
+    assert ("x-should-retry" not in response.headers) is declined
+
+
+@pytest.mark.parametrize("call", [chat, image])
+def test_a_success_whose_body_cannot_be_read_is_a_network_failure(upstream, call):
+    upstream.answer('{"aiRecord": ', 200, "application/json")
+    upstream.drop_after_body = True
+    response = call()
+    assert_error(response, 502, "upstream_unreachable")
+    assert response.headers["x-should-retry"] == "false"
+
+
+def test_an_upload_status_whose_body_cannot_be_read_is_kept(upstream):
+    upstream.assets_work = False
+    upstream.answer("{", 401, "application/json")
+    upstream.drop_after_body = True
+    url = {"url": "data:image/png;base64,aGk="}
+    content = [{"type": "image_url", "image_url": url}]
+    response = chat(messages=[{"role": "user", "content": content}])
+    assert_error(response, 401, "invalid_api_key")
 
 
 # --- Valid answers stay answers ---
@@ -593,15 +648,7 @@ def test_a_dropped_connection_is_not_sent_again_by_the_client(upstream, client, 
 def test_a_timeout_is_not_sent_again_by_the_client(
     upstream, client, call, started, monkeypatch
 ):
-    session = server.get_session()
-    send = session.send
-
-    def send_quickly(prepared: Any, **kwargs: Any) -> Any:
-        if prepared.method == "POST":
-            kwargs["timeout"] = 0.2
-        return send(prepared, **kwargs)
-
-    monkeypatch.setattr(session, "send", send_quickly)
+    send_quickly(monkeypatch)
     upstream.answer(" " if started else "")
     upstream.hangs = True
     with pytest.raises(openai.APIStatusError, match="charge it twice") as caught:
