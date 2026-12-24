@@ -158,8 +158,12 @@ JSON, this gateway does not give you that.
   instruction.
 - Chat images need a model that 1min.ai lists for images. An image address must
   be public.
-- Generated images come back as the addresses 1min.ai returns. `b64_json` is
-  not supported, even when `response_format` asks for it.
+- For a generated image, `url` holds the entry of `resultObject` that 1min.ai
+  returns, unchanged. 1min.ai documents it as a storage key such as
+  `images/example.webp`, not an address that can be downloaded, and gives the
+  download address in a separate field, `temporaryUrl`, which the gateway does
+  not pass on. `b64_json` is not supported, even when `response_format` asks
+  for it.
 - Tool calls are recognised in the text of the answer; see Tool Calling below.
 - A chat answer that is not streamed must be ready within about 90 seconds.
   After that 1min.ai returns an unfinished record, keeps writing the answer and
