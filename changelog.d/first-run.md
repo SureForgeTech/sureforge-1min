@@ -1,0 +1,2 @@
+- [INTERNAL] The README starts with commands that work from a clean clone (a local image build or plain Python) instead of an image that cannot be downloaded, shows the expected output, and explains the `one-min-ai-gateway` name.
+- [INTERNAL] The README lists the limits of the gateway, including the request fields it ignores, such as `temperature`, `max_tokens` and `response_format`, and says that it listens on all interfaces by default and how to limit that.
