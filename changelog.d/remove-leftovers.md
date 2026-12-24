@@ -1,0 +1,1 @@
+- [INTERNAL] Remove the files of retired tooling (`contract/`, `internal/operator-notes/`), replace the pull request template that described checks which no longer exist, and correct outdated statements in `AGENTS.md`.
