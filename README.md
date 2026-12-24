@@ -6,30 +6,84 @@ OpenAI-compatible gateway for [1min.ai](https://1min.ai/).
 OpenAI-compatible surface for clients that expect `/v1/models`,
 `/v1/chat/completions`, and `/v1/images/generations`.
 
+The repository is called `sureforge-1min`. The program, the Python package and
+the container keep the name the project started with, `one-min-ai-gateway`.
+
 ## Run
 
-Use the published container image:
+You need a 1min.ai API key to get answers, but not to start the gateway. There
+is no public container image yet, so build it from a clone:
 
 ```sh
-docker run --rm -p 5001:5001 ghcr.io/abd-enterprises/one-min-ai-gateway:latest
+git clone https://github.com/SureForgeTech/sureforge-1min.git
+cd sureforge-1min
+docker build -t one-min-ai-gateway:local .
+docker run --rm -p 127.0.0.1:5001:5001 one-min-ai-gateway:local
 ```
 
-Or build locally with Docker Compose:
+Or run it with Python 3.11 or later, from the same directory:
 
 ```sh
-docker compose up -d --build
+python3 -m venv .venv
+. .venv/bin/activate
+pip install .
+HOST=127.0.0.1 one-min-ai-gateway
 ```
 
-The gateway listens at:
+Then, in another terminal:
 
-```text
-http://localhost:5001/v1
+```sh
+curl http://localhost:5001/healthz
 ```
 
-Clients pass the 1min.ai API key as an OpenAI-style bearer token. The
-gateway does not store API keys.
+```json
+{"ok":true,"version":"0.1.1"}
+```
 
-Useful environment variables:
+Put your 1min.ai key in place of `YOUR_1MIN_API_KEY` and ask a question (this
+uses credits of your account):
+
+```sh
+curl http://localhost:5001/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_1MIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "Say hello."}]}'
+```
+
+The answer has the OpenAI shape, on one line; the text, the id and the counts
+differ:
+
+```json
+{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"Hello!","role":"assistant"}}],"created":1798070400,"id":"chatcmpl-...","model":"gpt-4o-mini","object":"chat.completion","usage":{"completion_tokens":2,"prompt_tokens":5,"total_tokens":7}}
+```
+
+`curl http://localhost:5001/v1/models` lists the model names. OpenAI clients
+use the base URL `http://localhost:5001/v1` and the 1min.ai key as the API key.
+The gateway does not store API keys.
+
+### Who can reach it
+
+By default the gateway listens on all network interfaces (`HOST=0.0.0.0`),
+has no login of its own and allows browser requests from any site
+(`CORS_ALLOW_ORIGIN=*`). A caller needs a 1min.ai key to get an answer, but
+`/healthz` and `/v1/models` need none. The traffic is plain HTTP, so on a
+network the keys can be read on the way.
+
+The commands above accept connections from your own computer only. In a
+container, leave `HOST` alone and limit the published port, as
+`-p 127.0.0.1:5001:5001` does. To serve other machines, put a proxy with TLS in
+front.
+
+Docker Compose publishes the port on all interfaces and starts the container
+again after a reboot. To limit it to your own computer:
+
+```sh
+ONE_MIN_GATEWAY_PORT=127.0.0.1:5001 docker compose up -d --build
+```
+
+## Settings
+
+The gateway reads its settings from environment variables:
 
 - `PORT`: listen port inside the container, default `5001`
 - `HOST`: listen host, default `0.0.0.0`
@@ -51,15 +105,6 @@ Useful environment variables:
 - `GATEWAY_POOL_SIZE`: maximum connection pool size inside HTTP persistent adapters, default `20`
 - `GATEWAY_POOL_CONNECTIONS`: persistent pool connections count inside HTTP persistent adapters, default `20`
 - `PROPAGATE_HEADERS`: comma-separated list of HTTP request headers to forward from incoming clients to upstream 1min.ai (e.g. `X-Gateway-Trace,X-Client-Id`), default `""`
-
-## Plain Python
-
-```sh
-python -m venv .venv
-. .venv/bin/activate
-pip install -e .
-python server.py
-```
 
 ## OpenCode
 
@@ -92,6 +137,34 @@ Store the credential with OpenCode or pass it as the client API key.
 - `GET /v1/models`
 - `POST /v1/chat/completions`
 - `POST /v1/images/generations`
+
+## Limits
+
+The gateway reads only these request fields:
+
+- chat: `model`, `messages`, `tools`, `stream` and `stream_options.include_usage`
+- images: `model`, `prompt`, `n` and `size`
+
+**Every other field is ignored without an error.** That includes
+`temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`,
+`tool_choice` and `response_format`. Many clients send some of them with every
+request, so refusing them would stop those clients from working. If you depend
+on one, for example `max_tokens` to limit cost or `response_format` to get
+JSON, this gateway does not give you that.
+
+- A chat request always returns one choice; `n` is ignored.
+- The messages of a conversation are joined into one text prompt with a role
+  name before each. The system message is part of that text, not a separate
+  instruction.
+- Chat images need a model that 1min.ai lists for images. An image address must
+  be public.
+- Generated images come back as the addresses 1min.ai returns. `b64_json` is
+  not supported, even when `response_format` asks for it.
+- Tool calls are recognised in the text of the answer; see Tool Calling below.
+- The gateway waits up to three minutes for 1min.ai to send data. It does not
+  poll for an answer that is still being processed after that.
+- There are no other endpoints: no embeddings, audio, files, Responses API or
+  legacy completions.
 
 ## Token counts
 
@@ -140,9 +213,11 @@ guarantee of native tool calling support from every model.
 
 ## Image Publishing
 
-Pushes to `main` publish `ghcr.io/abd-enterprises/one-min-ai-gateway:latest`
-and a `sha-<commit>` tag; pushing a `v*` tag also publishes `X.Y.Z` and `X.Y`
-tags. Images are built for `linux/amd64` and `linux/arm64`.
+Pushes to `main` build `ghcr.io/sureforgetech/sureforge-1min:latest` and a
+`sha-<commit>` tag; pushing a `v*` tag also builds `X.Y.Z` and `X.Y` tags, for
+`linux/amd64` and `linux/arm64`. The package is not public, so
+`docker pull` without access answers `unauthorized` (checked 2026-12-23); build
+the image from a clone instead.
 
 The image verifies build and runtime dependency hashes from
 `requirements-container.txt`, then builds the local package offline.
