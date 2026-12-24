@@ -2894,10 +2894,10 @@ def image_addresses(record: dict[str, Any]) -> list[str]:
     ``resultObject`` lists the images by storage key, which cannot be
     downloaded. ``temporaryUrl`` holds the address of one image as text, or a
     list of addresses. An address belongs to the image whose key its path ends
-    with. When there are as many addresses as results, the others are paired
-    in order; with any other number that would be a guess. The documentation
-    shows several images with the address of the first one only, so there can
-    be fewer addresses than images.
+    with. An address that ends with no key is left out, because its place in
+    the list does not prove whose it is. Only a single address of a single
+    result needs no such proof. The documentation shows several images with the
+    address of the first one only, so there can be fewer addresses than images.
 
     Args:
         record: The aiRecord of a finished request.
@@ -2936,11 +2936,8 @@ def image_addresses(record: dict[str, Any]) -> list[str]:
             if address and ending == longest and index not in found:
                 found[index] = address
                 break
-    if len(addresses) == len(results):
-        for index in images:
-            paired = addresses[index]
-            if index not in found and paired and paired not in found.values():
-                found[index] = paired
+    if images and not found and len(addresses) == len(results) == 1 and addresses[0]:
+        found[0] = addresses[0]
     if len(found) < len(images):
         # The keys stay out of the log, because they can hold words of the
         # prompt. The record lists them.
@@ -3003,10 +3000,11 @@ def fetch_record(record_id: str, api_key: str) -> dict[str, Any] | None:
     return body
 
 
-def _storage_keys(body: Any) -> list[str]:
+def _storage_keys(body: Any, api_key: str) -> list[str]:
     """Return the storage keys an answer lists, each on one line."""
+    # The key of the caller is removed first: a cut could leave a part of it.
     return [
-        " ".join(item.split())[:MAX_ERROR_MESSAGE]
+        " ".join(item.split()).replace(api_key, "[redacted]")[:MAX_ERROR_MESSAGE]
         for item in _image_results(_answer_record(body))
         if isinstance(item, str) and item.strip()
     ]
@@ -3026,7 +3024,7 @@ def missing_image(
     Returns:
         UpstreamFailure: The failure, with what is needed to find the result.
     """
-    keys = _storage_keys(latest)
+    keys = _storage_keys(latest, api_key)
     if keys and not is_failure(latest) and not is_unfinished(latest):
         logger.error("1min.ai gave no address for an image")
         failure = UpstreamFailure(
@@ -3038,14 +3036,13 @@ def missing_image(
     else:
         failure = upstream_failure(latest, api_key=api_key)
     # The lookup can list less than the answer before it.
-    keys = keys or _storage_keys(first)
+    keys = keys or _storage_keys(first, api_key)
     if not failure.message.endswith((".", "!", "?")):
         failure.message += "."
     if record_id:
         failure.message += f" Record id at 1min.ai: {record_id}."
     if keys:
         failure.message += f" Storage key: {', '.join(keys)}."
-    failure.message = failure.message.replace(api_key, "[redacted]")
     return failure
 
 
@@ -3153,7 +3150,7 @@ def image_generations() -> tuple[Response, int]:
         {"created": int(time.time()), "data": [{"url": url} for url in urls]}
     )
     record_id = _record_id(upstream_data)
-    if record_id and len(urls) < len(_storage_keys(upstream_data)):
+    if record_id and len(urls) < len(_storage_keys(upstream_data, api_key)):
         # The images left out may be charged, and the record lists them.
         response.headers[RECORD_ID_HEADER] = record_id
         response.headers["Access-Control-Expose-Headers"] = RECORD_ID_HEADER

@@ -682,9 +682,11 @@ def test_an_image_without_a_usable_address_is_an_error(upstream, caplog, keys, f
 @pytest.mark.parametrize(
     "keys,field,expected",
     [
-        pytest.param(KEYS[:2], ["a", "b"], ["a", "b"], id="in-order"),
-        pytest.param(KEYS[:3], [KEYS[1], "b", "c"], [KEYS[1], "c"], id="one-by-key"),
-        pytest.param([None, KEYS[0]], ["a", "b"], ["b"], id="empty-result"),
+        pytest.param(KEYS[:2], ["a", "b"], None, id="same-number"),
+        pytest.param(KEYS[:3], [KEYS[1], "b", "c"], [KEYS[1]], id="one-by-key"),
+        pytest.param([None, KEYS[0]], ["a", "b"], None, id="empty-result"),
+        pytest.param([KEYS[0]] * 2, [KEYS[0]], [KEYS[0]], id="used-once"),
+        pytest.param([KEYS[0]] * 2, [KEYS[0]] * 2, [KEYS[0]] * 2, id="twice-given"),
         pytest.param([KEYS[0], None], ["", "b"], None, id="other-place"),
         pytest.param(KEYS[:2], ["a"], None, id="fewer"),
         pytest.param(
@@ -702,7 +704,7 @@ def test_an_image_without_a_usable_address_is_an_error(upstream, caplog, keys, f
         pytest.param(KEYS[:1], ["a", "b"], None, id="more"),
     ],
 )
-def test_addresses_are_paired_in_order_only_when_the_numbers_match(
+def test_an_address_needs_the_key_of_its_image_and_is_used_once(
     upstream, keys, field, expected
 ):
     upstream.answer(
@@ -710,7 +712,8 @@ def test_addresses_are_paired_in_order_only_when_the_numbers_match(
     )
     response = image()
     if expected is None:
-        assert_error(response, 502, "upstream_error")
+        message = assert_error(response, 502, "upstream_error")["message"]
+        assert "https://" not in message
     else:
         urls = [item["url"] for item in response.json["data"]]
         assert urls == [address(name) for name in expected]
@@ -1107,6 +1110,14 @@ def test_the_key_of_the_caller_is_removed_from_a_storage_key(upstream):
     message = assert_error(image(), 502, "upstream_error")["message"]
     assert "images/[redacted].png" in message
     assert API_KEY not in message
+
+
+def test_no_part_of_the_key_of_the_caller_is_left_by_a_cut(upstream):
+    start = "x" * (server.MAX_ERROR_MESSAGE - 8)
+    upstream.answer(with_id(image_record([start + API_KEY + ".png"])))
+    message = assert_error(image(), 502, "upstream_error")["message"]
+    assert start in message
+    assert API_KEY[:4] not in message
 
 
 @pytest.mark.parametrize("how", ["dropped", "timeout", "524"])

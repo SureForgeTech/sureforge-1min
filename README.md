@@ -186,7 +186,8 @@ guarantee of native tool calling support from every model.
 `POST /v1/images/generations` returns the download address of each image in
 `url`. 1min.ai lists the images of an answer by storage key and gives the
 address separately, in `temporaryUrl`; the gateway returns the address that
-belongs to each key.
+belongs to each key. This is based on the documentation of 1min.ai and has not
+yet been tested with a real answer.
 
 - The address is signed and valid for a limited time, so save the image soon.
   1min.ai does not document how long.
