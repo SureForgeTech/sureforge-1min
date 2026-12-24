@@ -24,6 +24,10 @@ class FakeHTTPResponse:
         self.text = text
         self.headers = headers or {}
 
+    @property
+    def content(self) -> bytes:
+        return self.text.encode("utf-8")
+
     def json(self) -> Any:
         return json.loads(self.text)
 
@@ -1100,7 +1104,7 @@ def test_a_request_that_failed_in_the_network_is_not_sent_again(monkeypatch):
         "/v1/chat/completions", json=_chat_body(), headers=_chat_headers()
     )
 
-    assert response.status_code == 500
+    assert response.status_code == 502
     assert session.calls == 1
 
 
@@ -1234,6 +1238,8 @@ def test_a_replaced_response_is_closed(monkeypatch):
     closed: list[bool] = []
 
     class Response:
+        content = b""
+
         def __init__(self, status_code: int) -> None:
             self.status_code = status_code
             self.headers: dict[str, str] = {}

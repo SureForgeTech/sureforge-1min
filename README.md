@@ -122,6 +122,55 @@ A word that no tokeniser holds in one piece is counted as one token, while a
 real tokeniser splits it into several. No rule of that kind can be had without
 the vocabulary of the model, so the count stays an estimate.
 
+## Errors
+
+Every failure has the error body of the OpenAI API. 1min.ai can report a
+failure inside an HTTP 200 answer; the gateway gives it an error status:
+
+| What happened | Status | `code` |
+|---|---|---|
+| `model` is not a non-empty string | 400 | `invalid_model` |
+| `messages` or `tools` is malformed | 400 | `invalid_request_error` |
+| 1min.ai refused the key | 401 | `invalid_api_key` |
+| The account has no credits left | 429 | `insufficient_quota` |
+| 1min.ai limited the rate | 429 | `rate_limit_exceeded` |
+| 1min.ai failed, or its answer holds no result | 502 | `upstream_error` |
+| The connection to 1min.ai failed | 502 | `upstream_unreachable` |
+| 1min.ai did not answer in time, or was still working on the answer | 504 | `upstream_timeout` |
+
+Any other error status of 1min.ai is passed on.
+
+**Sending a request again can charge you twice.** For a chat that is not
+streamed, 1min.ai stops waiting after about 90 seconds and returns an unfinished
+record. It still writes the answer and charges it, but the gateway does not
+fetch it later: you get the `504`. A connection that breaks or times out may
+have carried the request too.
+
+Many clients send a request again on their own after a 429 or a 5xx, the
+official OpenAI clients twice by default. The gateway therefore adds the header
+`x-should-retry: false` to every error after which the request may have been
+charged, and the official clients obey it. The header is left out only when the
+request was not handled: 1min.ai declined it with a 429 or 503, no connection
+to 1min.ai was made, or the gateway refused it. **A client that ignores the
+header sends the request again, and each time can be charged.** The Vercel AI
+SDK, which the OpenCode example uses, goes by the status alone (read in its
+source on 2026-12-23). Switch retries off in such a client (`maxRetries: 0` in
+the AI SDK). A client that gives up waiting before the gateway answers, because
+its own timeout is short, may send the request again as well.
+
+A stream that fails before its first chunk gets the same status and body. A
+stream that fails later ends with a `data:` line that holds the error body,
+without a `finish_reason` and without `[DONE]`: treat its text as incomplete.
+That includes a stream that ends without the `done` event of 1min.ai while its
+record says the answer is still being written.
+
+One case cannot be told apart: 1min.ai does not promise a `done` event, so a
+stream that closes in good order after some text, without `done` and without
+such a record, is passed on as a finished answer. Its text could be cut off.
+
+1min.ai does not document how this API reports missing credits, so the gateway
+recognises them by the words of the error message.
+
 ## Tool Calling
 
 1min.ai models do not consistently return native OpenAI `tool_calls`.
@@ -131,6 +180,33 @@ tool-call-shaped text patterns and converts those into OpenAI-compatible
 
 This is intentionally conservative. It should not be treated as a
 guarantee of native tool calling support from every model.
+
+## Images
+
+`POST /v1/images/generations` returns the download address of each image in
+`url`. 1min.ai lists the images of an answer by storage key and gives the
+address separately, in `temporaryUrl`; the gateway returns the address that
+belongs to each key. This is based on the documentation of 1min.ai and has not
+yet been tested with a real answer.
+
+- The address is signed and valid for a limited time, so save the image soon.
+  1min.ai does not document how long.
+- 1min.ai can make several images and give the address of one. Its
+  documentation shows this for some models, and no way to get the others. Only
+  images with an address are returned, so there can be fewer than `n`. The
+  header `x-1min-record-id` then names the record, which lists the storage key
+  of every image.
+- If the answer brings no image with an `http` or `https` address, because it is
+  not ready or has none, the gateway asks 1min.ai once more for the record. That
+  lookup starts no new image. If it does not help, the answer is a `504` when
+  the image is still being made and otherwise a `502`. The image may have been
+  charged, so do not send the request again: the message names the record id and
+  the storage key, if there is one. With your key you can read the record later,
+  at `GET https://api.1min.ai/api/results/<record id>`
+  ([documentation](https://docs.1min.ai/docs/api/get-result)). A request that
+  times out or loses its connection has no record id, and the message says so.
+- `response_format` can only be `url`. `b64_json` is refused with a `400` before
+  anything is sent to 1min.ai.
 
 ## Security
 
