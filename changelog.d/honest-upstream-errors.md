@@ -1,0 +1,4 @@
+- [FIX] A failure that 1min.ai reports inside an HTTP 200 answer, such as missing credits or a failed record, is answered with an error status instead of a success. An answer that was not ready in time is a `504`, and an image request without an image is an error instead of an empty list.
+- [FIX] A streamed answer that fails is no longer reported as a finished empty answer: a failure before the first chunk is an HTTP error, and a later one ends the stream with an error and without `[DONE]`.
+- [FIX] A dropped connection to 1min.ai is a `502`, a timeout is a `504` and a `model` that is not a non-empty string is a `400`, each in the OpenAI error shape, instead of `500 Internal Server Error`.
+- [SECURITY] Error messages and the log hold only the message 1min.ai wrote for the reader, one line without the caller's key; before, an answer without a message was copied whole, which could include the prompt.

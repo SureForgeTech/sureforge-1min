@@ -711,6 +711,27 @@ def image_model_ids() -> frozenset[str] | None:
     return frozenset(model_id(entry) for entry in catalog if model_id(entry))
 
 
+def error_body(message: str, status: int, code: str | None = None) -> dict[str, Any]:
+    """Build the body of an OpenAI-compatible error.
+
+    Args:
+        message: Readable error message.
+        status: HTTP status code.
+        code: Specific error code.
+
+    Returns:
+        dict[str, Any]: The error body.
+    """
+    return {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error" if status < 500 else "server_error",
+            "param": None,
+            "code": code,
+        }
+    }
+
+
 def error_response(
     message: str, status: int, code: str | None = None
 ) -> tuple[Response, int]:
@@ -724,16 +745,7 @@ def error_response(
     Returns:
         tuple[Response, int]: Flask response and status code.
     """
-    return jsonify(
-        {
-            "error": {
-                "message": message,
-                "type": "invalid_request_error" if status < 500 else "server_error",
-                "param": None,
-                "code": code,
-            }
-        }
-    ), status
+    return jsonify(error_body(message, status, code)), status
 
 
 def bearer_key() -> str | None:
@@ -1138,6 +1150,173 @@ def tool_message(tool_call: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class UpstreamFailure(Exception):
+    """A request the upstream did not answer, as the client is told about it."""
+
+    def __init__(self, message: str, status: int, code: str | None) -> None:
+        """Store the parts of the error response.
+
+        Args:
+            message: The message for the client.
+            status: The HTTP status for the client.
+            code: The error code for the client.
+        """
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.code = code
+
+
+# The documented states of an answer that failed. The documentation of 1min.ai
+# names both.
+FAILED_STATES = {"FAILURE", "FAILED"}
+
+# The error codes 1min.ai documents, and what they mean to an OpenAI client.
+UPSTREAM_ERROR_CODES: dict[str, tuple[int, str]] = {
+    "UNAUTHORIZED": (401, "invalid_api_key"),
+    "RATE_LIMITED": (429, "rate_limit_exceeded"),
+    "INVALID_REQUEST": (400, "invalid_request_error"),
+    "PROMPT_OBJECT_VALIDATION_FAILED": (400, "invalid_request_error"),
+}
+
+# 1min.ai does not document how its own API reports missing credits, so the
+# words are looked for. Only the text of a known failure is ever searched.
+_NO_CREDITS = re.compile(
+    r"\b(insufficient|enough|out of|no|exceed\w*)\b[\w\s]{0,40}\bcredits?\b"
+    r"|\bcredits?\b[\w\s]{0,40}\b(insufficient|not enough|exceeded|exhausted)\b",
+    re.IGNORECASE,
+)
+
+MAX_ERROR_MESSAGE = 300
+
+
+def _answer_record(body: Any) -> dict[str, Any]:
+    """Return the record of an upstream answer, or an empty one."""
+    record = body.get("aiRecord") if isinstance(body, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def _answer_state(body: Any) -> str:
+    """Return the state the upstream gives an answer, in capitals."""
+    return str(_answer_record(body).get("status") or "").upper()
+
+
+def is_failure(body: Any) -> bool:
+    """Tell whether the upstream says that the request failed."""
+    return isinstance(body, dict) and (
+        body.get("success") is False or _answer_state(body) in FAILED_STATES
+    )
+
+
+def _failure_details(body: Any) -> tuple[str, str]:
+    """Read the code and the message of a failure.
+
+    Only the fields meant for a reader are used. The rest of the answer can
+    hold the prompt, the account and internals of the upstream.
+
+    Args:
+        body: The parsed answer of the upstream.
+
+    Returns:
+        tuple[str, str]: The code and the message, empty when there is none.
+    """
+    if isinstance(body, str):
+        return "", body
+    if not isinstance(body, dict):
+        return "", ""
+    detail = _answer_record(body).get("aiRecordDetail")
+    result = detail.get("resultObject") if isinstance(detail, dict) else None
+    code = message = ""
+    for source in (body.get("error"), body, result):
+        if isinstance(source, str):
+            message = message or source
+        if not isinstance(source, dict):
+            continue
+        if isinstance(source.get("code"), str):
+            code = code or source["code"]
+        for key in ("message", "errorMessage"):
+            if isinstance(source.get(key), str):
+                message = message or source[key]
+    return code, message
+
+
+def upstream_failure(
+    body: Any, status_code: int = 200, api_key: str = ""
+) -> UpstreamFailure:
+    """Translate a failed answer of the upstream.
+
+    A failure can arrive with HTTP 200, so the status for the client comes
+    from the answer itself when the upstream status is not an error.
+
+    Args:
+        body: The parsed answer, or the text of an error event.
+        status_code: The HTTP status of the upstream.
+        api_key: The key of the caller, which is removed from the message.
+
+    Returns:
+        UpstreamFailure: The failure, ready to be raised or returned.
+    """
+    upstream_code, text = _failure_details(body)
+    if api_key:
+        text = text.replace(api_key, "[redacted]")
+    # The first line only: the lines after it are where a stack trace goes.
+    lines = text.strip().splitlines()
+    detail = lines[0][:MAX_ERROR_MESSAGE] if lines else ""
+    failed = status_code >= 400
+
+    status, code = status_code, None
+    if _NO_CREDITS.search(f"{upstream_code} {detail}".replace("_", " ")):
+        # The status and the code OpenAI uses for an account without credit.
+        status, code = 429, "insufficient_quota"
+    elif status_code in {401, 403}:
+        status, code, detail = 401, "invalid_api_key", ""
+    elif status_code == 429:
+        code = "rate_limit_exceeded"
+    elif not failed and upstream_code.upper() in UPSTREAM_ERROR_CODES:
+        status, code = UPSTREAM_ERROR_CODES[upstream_code.upper()]
+    elif not failed and not detail and _answer_state(body) == "PROCESSING":
+        status, code = 504, "upstream_timeout"
+        detail = "the answer was not ready in time and may still be processed"
+    elif not failed:
+        status, code = 502, "upstream_error"
+        detail = detail or "the answer holds no result"
+    elif status_code >= 500:
+        code = "upstream_error"
+
+    logger.error("1min.ai upstream error %s: %s", status_code, detail or code)
+    if code == "invalid_api_key":
+        return UpstreamFailure("Invalid Authentication", status, code)
+    prefix = f"1min.ai API error ({status_code})" if failed else "1min.ai API error"
+    return UpstreamFailure(f"{prefix}: {detail}" if detail else prefix, status, code)
+
+
+def network_failure(exc: requests.RequestException) -> UpstreamFailure:
+    """Translate a request that got no complete answer from the upstream.
+
+    The text of the exception can name hosts and header values, so only its
+    kind is logged and none of it reaches the client.
+
+    Args:
+        exc: The exception of the client library.
+
+    Returns:
+        UpstreamFailure: The failure, ready to be raised or returned.
+    """
+    logger.error("the connection to 1min.ai failed: %s", type(exc).__name__)
+    # A timeout while a stream is read is reported as a connection error that
+    # carries the timeout.
+    timed_out = isinstance(exc, requests.Timeout) or any(
+        isinstance(arg, urllib3.exceptions.ReadTimeoutError) for arg in exc.args
+    )
+    if timed_out:
+        return UpstreamFailure(
+            "1min.ai did not answer in time.", 504, "upstream_timeout"
+        )
+    return UpstreamFailure(
+        "The connection to 1min.ai failed.", 502, "upstream_unreachable"
+    )
+
+
 def upstream_error(response: requests.Response) -> tuple[Response, int]:
     """Parse and translate errors from upstream 1min.ai APIs.
 
@@ -1147,36 +1326,10 @@ def upstream_error(response: requests.Response) -> tuple[Response, int]:
     Returns:
         tuple[Response, int]: Translated API response and status.
     """
-    if response.status_code in {401, 403}:
-        return error_response("Invalid Authentication", 401, "invalid_api_key")
-    try:
-        body = response.json()
-    except ValueError:
-        body = response.text[:500]
-
-    error_msg = ""
-    if isinstance(body, dict):
-        if "error" in body:
-            err = body["error"]
-            if isinstance(err, dict):
-                error_msg = err.get("message") or err.get("errorMessage") or ""
-            elif isinstance(err, str):
-                error_msg = err
-        if not error_msg:
-            error_msg = (
-                body.get("message")
-                or body.get("errorMessage")
-                or body.get("error")
-                or ""
-            )
-
-    if not error_msg:
-        error_msg = str(body)
-
-    logger.error("1min.ai upstream error %s: %s", response.status_code, error_msg)
-    return error_response(
-        f"1min.ai API error ({response.status_code}): {error_msg}", response.status_code
+    failure = upstream_failure(
+        response_json(response), response.status_code, bearer_key() or ""
     )
+    return error_response(failure.message, failure.status, failure.code)
 
 
 def response_json(response: requests.Response) -> dict[str, Any] | None:
@@ -1527,6 +1680,20 @@ def secure_fetch(
     raise ValueError("Too many redirect hops detected.")
 
 
+def validate_model(model: Any) -> tuple[Response, int] | None:
+    """Verify that the model is a name.
+
+    Args:
+        model: The model of the request.
+
+    Returns:
+        tuple[Response, int] | None: Error response if invalid, else None.
+    """
+    if isinstance(model, str) and model.strip():
+        return None
+    return error_response("model must be a non-empty string.", 400, "invalid_model")
+
+
 def validate_messages(messages: Any) -> tuple[Response, int] | None:
     """Verify standard schema and format of messages list.
 
@@ -1686,7 +1853,7 @@ def upload_images(
             return upstream_error(upload)
         try:
             paths.append(upload_data["fileContent"]["path"])
-        except KeyError:
+        except (KeyError, TypeError):
             return upstream_error(upload)
     return paths
 
@@ -1709,6 +1876,9 @@ def build_payload(
         return validation
 
     model = data.get("model", config.DEFAULT_CHAT_MODEL)
+    validation = validate_model(model)
+    if validation is not None:
+        return validation
 
     # 19. Enhanced Model Warning Traces
     catalog = chat_models()
@@ -2071,7 +2241,11 @@ def chat_completions() -> tuple[Response, int] | Response:
         )
         if upstream.status_code != 200:
             return upstream_error(upstream)
-        stream: Iterator[str] = stream_response(upstream, data, model)
+        answer = stream_response(upstream, data, model, api_key)
+        # A failure before the first chunk is raised here, so the client gets
+        # an HTTP error instead of a stream.
+        answer.start()
+        stream: Iterator[str] = answer
         options = data.get("stream_options")
         if isinstance(options, dict) and options.get("include_usage") is True:
             stream = stream_with_usage(
@@ -2092,7 +2266,7 @@ def chat_completions() -> tuple[Response, int] | Response:
         return upstream_error(upstream)
 
     upstream_data = response_json(upstream)
-    if upstream_data is None:
+    if upstream_data is None or is_failure(upstream_data):
         return upstream_error(upstream)
     raw_text = extract_result_text(upstream_data)
     if raw_text is None:
@@ -2126,7 +2300,7 @@ def chat_completions() -> tuple[Response, int] | Response:
 
 
 def stream_response(
-    upstream: requests.Response, data: dict[str, Any], model: str
+    upstream: requests.Response, data: dict[str, Any], model: str, api_key: str = ""
 ) -> _ClosingStream:
     """Stream response back to client with robust tool call buffering protection and standard OpenAI formats.
 
@@ -2134,12 +2308,13 @@ def stream_response(
         upstream: Stream response object from 1min.ai.
         data: Core user request body.
         model: Target model indicator.
+        api_key: The key of the caller, which is kept out of error messages.
 
     Returns:
         _ClosingStream: The event-stream chunks. Closing it closes the upstream
         response.
     """
-    return _ClosingStream(upstream, _stream_body(upstream, data, model))
+    return _ClosingStream(upstream, _stream_body(upstream, data, model, api_key))
 
 
 class _ClosingStream:
@@ -2163,6 +2338,19 @@ class _ClosingStream:
         self._upstream = upstream
         self._chunks = chunks
         self._closed = False
+        self._first: str | None = None
+
+    def start(self) -> None:
+        """Read the first chunk, and keep it for the reader.
+
+        Raises:
+            UpstreamFailure: The upstream failed before there was a chunk.
+        """
+        try:
+            self._first = next(self._chunks)
+        except BaseException:
+            self.close()
+            raise
 
     def __iter__(self) -> _ClosingStream:
         """Return this iterator.
@@ -2176,13 +2364,22 @@ class _ClosingStream:
         """Return the next event-stream chunk.
 
         The upstream response is closed when the stream ends or fails, so the
-        connection is never left open.
+        connection is never left open. A failure is the last chunk: the status
+        has been sent by then, and without a finish reason or a ``[DONE]`` the
+        client can tell that the answer is not complete.
 
         Returns:
             str: The next chunk.
         """
+        if self._first is not None:
+            first, self._first = self._first, None
+            return first
         try:
             return next(self._chunks)
+        except UpstreamFailure as failure:
+            self.close()
+            body = error_body(failure.message, failure.status, failure.code)
+            return "data: " + json.dumps(body, ensure_ascii=False) + "\n\n"
         except BaseException:
             self.close()
             raise
@@ -2196,15 +2393,143 @@ class _ClosingStream:
         self._upstream.close()
 
 
+# The most text of a stream that is not an event stream the gateway keeps.
+MAX_STRAY_TEXT = 1024 * 1024
+
+
+def _delta_text(parsed: dict[str, Any]) -> str:
+    """Read the text of one data line of a stream."""
+    choices = parsed.get("choices")
+    source: Any = parsed
+    if isinstance(choices, list) and choices:
+        source = choices[0]
+    elif parsed.get("content"):
+        return str(parsed["content"])
+    delta = source.get("delta") if isinstance(source, dict) else None
+    return str(delta.get("content") or "") if isinstance(delta, dict) else ""
+
+
+class _UpstreamEvents:
+    """The text of an upstream stream, piece by piece.
+
+    The documented events are ``content``, ``result`` (the whole record),
+    ``done`` and ``error``. An iteration ends normally only when the upstream
+    gave an answer; everything else raises an UpstreamFailure.
+    """
+
+    def __init__(self, upstream: requests.Response, api_key: str) -> None:
+        """Store the stream.
+
+        Args:
+            upstream: The upstream response.
+            api_key: The key of the caller, kept out of error messages.
+        """
+        self._upstream = upstream
+        self._api_key = api_key
+        self._has_text = False
+        self._finished = False
+        self._record: Any = None
+        self._stray = ""
+
+    def _failure(self, body: Any) -> UpstreamFailure:
+        return upstream_failure(body, api_key=self._api_key)
+
+    def __iter__(self) -> Generator[str, None, None]:
+        """Yield the pieces of text.
+
+        Yields:
+            Generator[str, None, None]: The pieces of text.
+
+        Raises:
+            UpstreamFailure: The upstream failed or gave no answer.
+        """
+        try:
+            for text in self._read():
+                self._has_text = True
+                yield text
+        except requests.RequestException as exc:
+            # A connection that breaks after the end took nothing away.
+            if not self._finished:
+                raise network_failure(exc) from exc
+        if not self._has_text:
+            yield from self._text_of_record()
+
+    def _read(self) -> Generator[str, None, None]:
+        """Yield the text of the content events."""
+        event = ""
+        for raw_line in self._upstream.iter_lines(decode_unicode=False):
+            line = raw_line.decode("utf-8", errors="replace")
+            if not line:
+                if event == "error":
+                    break
+                event = ""
+            elif line.startswith("event:"):
+                event = line.split(":", 1)[1].strip()
+                self._finished = self._finished or event == "done"
+            elif line.startswith("data:"):
+                raw_data = line.split(":", 1)[1].strip()
+                if raw_data == "[DONE]":
+                    self._finished = True
+                    return
+                text = self._text_of_data(event, raw_data)
+                if text:
+                    yield text
+            elif len(self._stray) < MAX_STRAY_TEXT:
+                self._stray += line + "\n"
+        if event == "error":
+            # The event came without any data.
+            raise self._failure(None)
+
+    def _text_of_data(self, event: str, raw_data: str) -> str:
+        """Return the text of one data line, or raise the failure it reports."""
+        try:
+            parsed = json.loads(raw_data)
+        except json.JSONDecodeError:
+            parsed = raw_data
+        if event == "error":
+            raise self._failure(parsed)
+        if event == "result":
+            if is_failure(parsed):
+                raise self._failure(parsed)
+            self._record = parsed
+            # The record of a finished answer comes after all of its text.
+            self._finished = self._finished or _answer_state(parsed) == "SUCCESS"
+            return ""
+        if event not in {"", "content"}:
+            return ""
+        if not isinstance(parsed, dict):
+            return raw_data
+        text = _delta_text(parsed)
+        if not text and (parsed.get("error") or is_failure(parsed)):
+            raise self._failure(parsed)
+        return text
+
+    def _text_of_record(self) -> Generator[str, None, None]:
+        """Yield the text of an answer that came without any content event."""
+        record = self._record
+        if record is None and self._stray:
+            # The upstream answered with a plain JSON body.
+            try:
+                record = json.loads(self._stray)
+            except json.JSONDecodeError:
+                record = None
+        text = None
+        if isinstance(record, dict) and not is_failure(record):
+            text = extract_result_text(record)
+        if text:
+            yield text
+        elif text is None and (record is not None or not self._finished):
+            raise self._failure(record)
+
+
 def _stream_body(
-    upstream: requests.Response, data: dict[str, Any], model: str
+    upstream: requests.Response, data: dict[str, Any], model: str, api_key: str = ""
 ) -> Generator[str, None, None]:
     """Yield the event-stream chunks for the upstream response."""
     buffered_text = ""
     at_line_start = True
     dropping_line = False
     tail_size = 200
-    current_event = None
     stream_id = f"chatcmpl-{uuid.uuid4()}"
     tools = data.get("tools") or []
     in_tool_buffering = False
@@ -2272,38 +2597,7 @@ def _stream_body(
             + "\n\n"
         )
 
-    for raw_line in upstream.iter_lines(decode_unicode=False):
-        if raw_line == b"":
-            current_event = None
-            continue
-        line = raw_line.decode("utf-8", errors="replace")
-        if line.startswith("event:"):
-            current_event = line.split(":", 1)[1].strip()
-            continue
-        if not line.startswith("data:"):
-            continue
-        raw_data = line.split(":", 1)[1].strip()
-        if raw_data == "[DONE]":
-            break
-        if (current_event or "content") != "content":
-            continue
-        try:
-            parsed = json.loads(raw_data)
-
-            # 8. Robust OpenAI Stream Chunk Schema Support
-            choices = parsed.get("choices")
-            if isinstance(choices, list) and choices:
-                delta = choices[0].get("delta", {})
-                content = delta.get("content") or ""
-            else:
-                content = (
-                    parsed.get("content")
-                    or parsed.get("delta", {}).get("content")
-                    or ""
-                )
-        except json.JSONDecodeError:
-            content = raw_data
-
+    for content in _UpstreamEvents(upstream, api_key):
         if content:
             buffered_text += content
 
@@ -2433,6 +2727,9 @@ def image_generations() -> tuple[Response, int]:
         return error_response("No prompt provided.", 400, "invalid_request_error")
 
     model = data.get("model", config.DEFAULT_IMAGE_MODEL)
+    validation = validate_model(model)
+    if validation is not None:
+        return validation
     image_ids = image_model_ids()
     if image_ids is None:
         return error_response(
@@ -2472,13 +2769,13 @@ def image_generations() -> tuple[Response, int]:
         return upstream_error(upstream)
 
     upstream_data = response_json(upstream)
-    if upstream_data is None:
+    if upstream_data is None or is_failure(upstream_data):
         return upstream_error(upstream)
     try:
         urls = upstream_data["aiRecord"]["aiRecordDetail"]["resultObject"]
     except (KeyError, TypeError):
         return upstream_error(upstream)
-    if not isinstance(urls, list):
+    if not isinstance(urls, list) or not urls:
         return upstream_error(upstream)
     return jsonify(
         {"created": int(time.time()), "data": [{"url": url} for url in urls]}
@@ -2559,6 +2856,18 @@ def create_app() -> Flask:
             413,
             "request_too_large",
         )
+
+    @app.errorhandler(UpstreamFailure)
+    def handle_upstream_failure(exc: UpstreamFailure) -> tuple[Response, int]:
+        """Answer a request the upstream failed."""
+        return error_response(exc.message, exc.status, exc.code)
+
+    @app.errorhandler(requests.RequestException)
+    def handle_network_failure(
+        exc: requests.RequestException,
+    ) -> tuple[Response, int]:
+        """Answer a request that got no complete answer from the upstream."""
+        return handle_upstream_failure(network_failure(exc))
 
     @app.errorhandler(Exception)
     def handle_exception(exc: Exception) -> tuple[Response, int]:

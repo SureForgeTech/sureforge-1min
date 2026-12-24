@@ -122,6 +122,31 @@ A word that no tokeniser holds in one piece is counted as one token, while a
 real tokeniser splits it into several. No rule of that kind can be had without
 the vocabulary of the model, so the count stays an estimate.
 
+## Errors
+
+Every failure has the error body of the OpenAI API. 1min.ai can report a
+failure inside an HTTP 200 answer; the gateway gives it an error status:
+
+| What happened | Status | `code` |
+|---|---|---|
+| `model` is not a non-empty string | 400 | `invalid_model` |
+| 1min.ai refused the key | 401 | `invalid_api_key` |
+| The account has no credits left | 429 | `insufficient_quota` |
+| 1min.ai limited the rate | 429 | `rate_limit_exceeded` |
+| 1min.ai failed, or its answer holds no result | 502 | `upstream_error` |
+| The connection to 1min.ai failed | 502 | `upstream_unreachable` |
+| 1min.ai did not answer in time, or was still working on the answer | 504 | `upstream_timeout` |
+
+Any other error status of 1min.ai is passed on. A request that timed out may
+still have been processed and billed.
+
+A stream that fails before its first chunk gets the same status and body. A
+stream that fails later ends with a `data:` line that holds the error body,
+without a `finish_reason` and without `[DONE]`: treat its text as incomplete.
+
+1min.ai does not document how this API reports missing credits, so the gateway
+recognises them by the words of the error message.
+
 ## Tool Calling
 
 1min.ai models do not consistently return native OpenAI `tool_calls`.

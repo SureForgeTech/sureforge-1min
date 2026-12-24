@@ -1100,7 +1100,7 @@ def test_a_request_that_failed_in_the_network_is_not_sent_again(monkeypatch):
         "/v1/chat/completions", json=_chat_body(), headers=_chat_headers()
     )
 
-    assert response.status_code == 500
+    assert response.status_code == 502
     assert session.calls == 1
 
 
