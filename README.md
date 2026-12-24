@@ -140,12 +140,11 @@ Store the credential with OpenCode or pass it as the client API key.
 
 ## Limits
 
-The gateway reads only these request fields:
+From a chat request the gateway reads only `model`, `messages`, `tools`,
+`stream` and `stream_options.include_usage`. Of an image request it sends only
+`model`, `prompt`, `n` and `size` to 1min.ai.
 
-- chat: `model`, `messages`, `tools`, `stream` and `stream_options.include_usage`
-- images: `model`, `prompt`, `n` and `size`
-
-**Every other field is ignored without an error.** That includes
+**Every other chat field is ignored without an error.** That includes
 `temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`,
 `tool_choice` and `response_format`. Many clients send some of them with every
 request, so refusing them would stop those clients from working. If you depend
@@ -158,12 +157,7 @@ JSON, this gateway does not give you that.
   instruction.
 - Chat images need a model that 1min.ai lists for images. An image address must
   be public.
-- For a generated image, `url` holds the entry of `resultObject` that 1min.ai
-  returns, unchanged. 1min.ai documents it as a storage key such as
-  `images/example.webp`, not an address that can be downloaded, and gives the
-  download address in a separate field, `temporaryUrl`, which the gateway does
-  not pass on. `b64_json` is not supported, even when `response_format` asks
-  for it.
+- Generated images never come back as data: `b64_json` is not supported.
 - Tool calls are recognised in the text of the answer; see Tool Calling below.
 - A chat answer that is not streamed must be ready within about 90 seconds.
   After that 1min.ai returns an unfinished record, keeps writing the answer and
