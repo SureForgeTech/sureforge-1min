@@ -172,6 +172,11 @@ def asset_api_url() -> str:
     return f"{config.ONE_MIN_API_BASE_URL}/api/assets"
 
 
+def result_api_url(record_id: str) -> str:
+    """Return the upstream address of one record."""
+    return f"{config.ONE_MIN_API_BASE_URL}/api/results/{record_id}"
+
+
 def feature_api_url() -> str:
     return f"{config.ONE_MIN_API_BASE_URL}/api/features"
 
@@ -1227,14 +1232,16 @@ UPSTREAM_ERROR_CODES: dict[str, tuple[int, str]] = {
 _CREDITS = r"(?:(?:of|your|the|more|ai|api|account|team|available|remaining) )*credits?"
 _NO_CREDITS = re.compile(
     rf"\binsufficient {_CREDITS}\b"
-    rf"|\b(?:not|cannot|\w+n['\u2019]t) (?:\w+ )?enough {_CREDITS}\b"
+    rf"|\b(?:not|cannot|\w+n['\u2019]t) (?:\w+ ){{0,3}}(?:enough|sufficient) {_CREDITS}\b"
     rf"|\bout of {_CREDITS}\b"
     rf"|\bexceed(?:s|ed)? {_CREDITS}\b"
-    r"|\bno (?:more )?credits? (?:left|remaining|remain|available)\b"
-    r"|\b(?:have|has) no (?:more )?credits?(?=\s*(?:[.,;:!]|$))"
+    rf"|\b(?:no|0|zero) {_CREDITS} (?:left|remaining|remain|available)\b"
+    rf"|\b(?:have|has) (?:only )?(?:no|0|zero) {_CREDITS}(?=\s*(?:[.,;:!]|$))"
+    r"|\brequires? [\d.,]+ credits?,? but\b"
+    rf"|\bused (?:up|all) {_CREDITS}\b"
     r"|^\s*no credits?[\s.!]*$"
-    r"|\bcredits? (?:(?:limit|balance|quota) )?(?:(?:is|are|was|has been|have been) )?"
-    r"(?:insufficient|not enough|too low|exceeded|exhausted|used up)\b",
+    r"|\bcredits? (?:(?:limit|balance|quota) )?(?:(?:is|are|was|has|have|has been|have been) )?"
+    r"(?:insufficient|not enough|too low|exceeded|exhausted|used up|reached|run out)\b",
     re.IGNORECASE,
 )
 
@@ -2676,7 +2683,8 @@ class _UpstreamEvents:
             text = extract_result_text(record)
         if text:
             yield text
-        elif text is None and (record is not None or not self._finished):
+        elif text is None:
+            # A "done" on its own brings no answer either.
             raise self._failure(record)
 
 
@@ -2870,14 +2878,23 @@ def _is_web_address(value: str) -> bool:
         return False
 
 
+def _image_results(record: dict[str, Any]) -> list[Any]:
+    """Return the results a record lists, or an empty list."""
+    detail = record.get("aiRecordDetail")
+    results = detail.get("resultObject") if isinstance(detail, dict) else None
+    return results if isinstance(results, list) else []
+
+
 def image_addresses(record: dict[str, Any]) -> list[str]:
     """Return the download addresses of the images of a record.
 
     ``resultObject`` lists the images by storage key, which cannot be
     downloaded. ``temporaryUrl`` holds the address of one image as text, or a
     list of addresses. An address belongs to the image whose key its path ends
-    with. The documentation shows several images with the address of the first
-    one only, so there can be fewer addresses than images.
+    with. When there are as many addresses as results, the others are paired
+    in order; with any other number that would be a guess. The documentation
+    shows several images with the address of the first one only, so there can
+    be fewer addresses than images.
 
     Args:
         record: The aiRecord of a finished request.
@@ -2886,37 +2903,127 @@ def image_addresses(record: dict[str, Any]) -> list[str]:
         list[str]: The addresses, in the order of the images. An image without
         an address is left out.
     """
-    detail = record.get("aiRecordDetail")
-    results = detail.get("resultObject") if isinstance(detail, dict) else None
-    if not isinstance(results, list):
-        return []
-    images = [item for item in results if isinstance(item, str) and item.strip()]
+    results = _image_results(record)
     given = record.get("temporaryUrl")
+    given = given if isinstance(given, list) else [given]
     addresses = [
-        item
-        for item in (given if isinstance(given, list) else [given])
-        if isinstance(item, str) and _is_web_address(item)
+        item if isinstance(item, str) and _is_web_address(item) else None
+        for item in given
     ]
-    found = []
-    for image in images:
-        ending = "/" + image.strip().lstrip("/")
-        matches = [
-            address
-            for address in addresses
-            if unquote(urlparse(address).path).endswith(ending)
-        ]
+    images = {
+        index: item.strip()
+        for index, item in enumerate(results)
+        if isinstance(item, str) and item.strip()
+    }
+    found: dict[int, str] = {}
+    for index, image in images.items():
+        ending = "/" + image.lstrip("/")
         if _is_web_address(image):
-            found.append(image)
-        elif matches:
-            found.append(matches[0])
-        elif len(images) == len(addresses) == 1:
-            # One image and one address can only belong together.
-            found.append(addresses[0])
+            found[index] = image
+            continue
+        for address in addresses:
+            if address and unquote(urlparse(address).path).endswith(ending):
+                found[index] = address
+                break
+    if len(addresses) == len(results):
+        for index in images:
+            paired = addresses[index]
+            if index not in found and paired and paired not in found.values():
+                found[index] = paired
     if len(found) < len(images):
         logger.warning(
             "1min.ai gave an address for %d of %d images", len(found), len(images)
         )
-    return found
+    return [found[index] for index in sorted(found)]
+
+
+def finished_image_addresses(body: dict[str, Any]) -> list[str]:
+    """Return the addresses of an answer, or none when it is not finished."""
+    if is_failure(body) or is_unfinished(body):
+        return []
+    return image_addresses(_answer_record(body))
+
+
+# The id of a record, as it may stand in a path. The documentation shows ids
+# in the form of a UUID that hold letters other than the hexadecimal ones.
+_RECORD_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _record_id(body: Any) -> str:
+    """Return the id of the record of an answer, or an empty text."""
+    value = _answer_record(body).get("uuid")
+    return value if isinstance(value, str) and _RECORD_ID.fullmatch(value) else ""
+
+
+def fetch_record(record_id: str, api_key: str) -> dict[str, Any] | None:
+    """Ask once for a record that 1min.ai has already made.
+
+    This reads the documented Get Result API. It starts no new work.
+
+    Args:
+        record_id: The id of the record.
+        api_key: The key of the caller.
+
+    Returns:
+        dict[str, Any] | None: The answer, or None when there is no record in
+        it. A lookup that fails must not hide what is already known.
+    """
+    try:
+        response = get_session().get(
+            result_api_url(record_id),
+            headers={"API-KEY": api_key, **propagated_headers()},
+            timeout=30,
+            # The key must not follow a redirect to another host.
+            allow_redirects=False,
+            verify=config.GATEWAY_VERIFY_SSL,
+        )
+    except requests.RequestException as exc:
+        logger.warning("could not look up a record: %s", type(exc).__name__)
+        return None
+    body = response_json(response) if response.status_code == 200 else None
+    if not _answer_record(body):
+        logger.warning("could not look up a record: status %d", response.status_code)
+        return None
+    return body
+
+
+def missing_image(
+    body: dict[str, Any], record_id: str, api_key: str
+) -> UpstreamFailure:
+    """Describe an image request that brought no address.
+
+    Args:
+        body: The last answer about the record.
+        record_id: The id of the record, or an empty text.
+        api_key: The key of the caller, which is removed from the message.
+
+    Returns:
+        UpstreamFailure: The failure, with what is needed to find the result.
+    """
+    results = _image_results(_answer_record(body))
+    keys = [
+        " ".join(item.split())[:MAX_ERROR_MESSAGE]
+        for item in results
+        if isinstance(item, str) and item.strip()
+    ]
+    if keys and not is_failure(body) and not is_unfinished(body):
+        logger.error("1min.ai gave no address for an image")
+        failure = UpstreamFailure(
+            "1min.ai made the image but gave no address to download it from. "
+            + _MAYBE_CHARGED,
+            502,
+            "upstream_error",
+        )
+    else:
+        failure = upstream_failure(body, api_key=api_key)
+    if not failure.message.endswith((".", "!", "?")):
+        failure.message += "."
+    if record_id:
+        failure.message += f" Record id at 1min.ai: {record_id}."
+    if keys:
+        failure.message += f" Storage key: {', '.join(keys)}."
+    failure.message = failure.message.replace(api_key, "[redacted]")
+    return failure
 
 
 @bp.route("/v1/images/generations", methods=["POST", "OPTIONS"])
@@ -2996,26 +3103,16 @@ def image_generations() -> tuple[Response, int]:
         return upstream_error(upstream)
 
     upstream_data = response_json(upstream)
-    if (
-        upstream_data is None
-        or is_failure(upstream_data)
-        or is_unfinished(upstream_data)
-    ):
+    if upstream_data is None or is_failure(upstream_data):
         return upstream_error(upstream)
-    record = _answer_record(upstream_data)
-    urls = image_addresses(record)
+    urls = finished_image_addresses(upstream_data)
     if not urls:
-        detail = record.get("aiRecordDetail")
-        if not isinstance(detail, dict) or not detail.get("resultObject"):
-            return upstream_error(upstream)
-        logger.error("1min.ai gave no address for an image")
-        return error_response(
-            "1min.ai returned no address to download the image from. The request "
-            "may have been charged.",
-            502,
-            "upstream_error",
-            may_resend=False,
-        )
+        # The result may be ready by now, and it may already be charged.
+        record_id = _record_id(upstream_data)
+        latest = fetch_record(record_id, api_key) if record_id else None
+        urls = finished_image_addresses(latest) if latest else []
+        if not urls:
+            raise missing_image(latest or upstream_data, record_id, api_key)
     return jsonify(
         {"created": int(time.time()), "data": [{"url": url} for url in urls]}
     ), 200

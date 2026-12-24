@@ -193,9 +193,15 @@ belongs to each key.
 - 1min.ai can make several images and give the address of one. Its
   documentation shows this for some models, and no way to get the others. Only
   images with an address are returned, so there can be fewer than `n`.
-- If no image has an `http` or `https` address, the answer is a `502` with the
-  code `upstream_error`. The images may have been charged. The documentation of
-  1min.ai shows answers of the Ideogram models without an address.
+- If the answer brings no image with an `http` or `https` address, because it is
+  not ready or has none, the gateway asks 1min.ai once more for the record. That
+  lookup starts no new image. If it does not help, the answer is a `504` when
+  the image is still being made and otherwise a `502`. The image may have been
+  charged, so do not send the request again: the message names the record id and
+  the storage key, if there is one. With your key you can read the record later,
+  at `GET https://api.1min.ai/api/results/<record id>`
+  ([documentation](https://docs.1min.ai/docs/api/get-result)). A request that
+  times out or loses its connection has no record id to name.
 - `response_format` can only be `url`. `b64_json` is refused with a `400` before
   anything is sent to 1min.ai.
 

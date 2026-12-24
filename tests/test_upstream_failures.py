@@ -58,6 +58,9 @@ class Upstream:
         self.decline_first = False
         self.assets_work = True
         self.posts: list[str] = []
+        # The answers of the lookup of a record, and the lookups that came.
+        self.lookup: tuple[int, Any] | None = None
+        self.lookups: list[tuple[str, str | None]] = []
 
     def answer(self, body: Any, status: int = 200, content_type: str = "") -> None:
         text = body if isinstance(body, str) else json.dumps(body)
@@ -84,6 +87,16 @@ def upstream(monkeypatch):
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(body), body))
 
         def do_GET(self) -> None:
+            if "/api/results/" in self.path:
+                state.lookups.append((self.path, self.headers.get("API-KEY")))
+                if state.lookup is None:
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                status, body = state.lookup
+                self.send_all(status, "application/json", json.dumps(body).encode())
+                self.wfile.write(b"0\r\n\r\n")
+                return
             models = {"models": [{"modelId": "gpt-4o"}, {"modelId": "flux"}]}
             self.send_all(200, "application/json", json.dumps(models).encode())
             self.wfile.write(b"0\r\n\r\n")
@@ -275,6 +288,8 @@ def test_a_refused_key_is_never_reported_as_missing_credits(upstream, status):
         "Insufficient GPU capacity, credits were refunded",
         "Not enough capacity; your credits were returned",
         "No results. Credits: 5",
+        "Not finished. 0 credits were used",
+        "The model requires 5 credits and is busy",
     ],
 )
 def test_a_failure_that_cost_nothing_is_not_missing_credits(upstream, text):
@@ -297,6 +312,16 @@ def test_a_failure_that_cost_nothing_is_not_missing_credits(upstream, text):
         "Your credit balance is too low",
         "Credit limit exceeded",
         "Credits have been exhausted",
+        "You do not have sufficient credits",
+        "You do not currently have enough credits",
+        "The team does not have enough remaining credits",
+        "You have 0 credits left",
+        "No available credits left",
+        "You have no remaining credits.",
+        "The feature requires 1,200 credits, but the team only has 0 credits",
+        "You have used all of your credits",
+        "Credit limit reached",
+        "Your credits have run out",
     ],
 )
 def test_missing_credits_are_recognised(upstream, text):
@@ -320,7 +345,16 @@ def test_a_stream_that_fails_before_any_text_is_an_http_error(upstream, body):
     assert "The provider is busy." in error["message"]
 
 
-@pytest.mark.parametrize("body", ["event: error\n\n", "event: error\n", ""])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "event: error\n\n",
+        "event: error\n",
+        "",
+        event("done", {"message": "Stream completed"}),
+        "data: [DONE]\n\n",
+    ],
+)
 def test_a_stream_without_an_answer_is_an_http_error(upstream, body):
     upstream.answer(body)
     assert_error(chat(stream=True), 502, "upstream_error")
@@ -627,7 +661,7 @@ def test_one_image_and_one_address_belong_together(upstream):
         pytest.param(KEYS[:1], (address(KEYS[0]) + "\nx",), id="line-break"),
         pytest.param(KEYS[:2], (address("images/unknown.png"),), id="whose"),
         pytest.param(
-            KEYS[:2], ([address("images/a.png"), address("images/b.png")],), id="whose2"
+            KEYS[:3], ([address("images/a.png"), address("images/b.png")],), id="whose2"
         ),
         pytest.param(["ftp://example.com/a.png"], (), id="ftp-result"),
     ],
@@ -638,7 +672,130 @@ def test_an_image_without_a_usable_address_is_an_error(upstream, caplog, keys, f
     error = assert_error(response, 502, "upstream_error")
     assert "no address" in error["message"]
     assert response.headers["x-should-retry"] == "false"
-    assert keys[0] not in response.get_data(as_text=True) + caplog.text
+    assert f"Storage key: {', '.join(keys)}." in error["message"]
+    assert keys[0] not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "keys,field,expected",
+    [
+        pytest.param(KEYS[:2], ["a", "b"], ["a", "b"], id="in-order"),
+        pytest.param(KEYS[:3], [KEYS[1], "b", "c"], [KEYS[1], "c"], id="one-by-key"),
+        pytest.param([None, KEYS[0]], ["a", "b"], ["b"], id="empty-result"),
+        pytest.param([KEYS[0], None], ["", "b"], None, id="other-place"),
+        pytest.param(KEYS[:2], ["a"], None, id="fewer"),
+        pytest.param(KEYS[:1], ["a", "b"], None, id="more"),
+    ],
+)
+def test_addresses_are_paired_in_order_only_when_the_numbers_match(
+    upstream, keys, field, expected
+):
+    upstream.answer(
+        image_record(keys, [address(name) if name else "" for name in field])
+    )
+    response = image()
+    if expected is None:
+        assert_error(response, 502, "upstream_error")
+    else:
+        urls = [item["url"] for item in response.json["data"]]
+        assert urls == [address(name) for name in expected]
+
+
+# --- One last look for an image that may be charged ---
+
+RECORD_ID = "120qae97-d77d-468d-9d78-2e7c0b2bbb98"
+
+
+def with_id(body: dict[str, Any], record_id: Any = RECORD_ID) -> dict[str, Any]:
+    body["aiRecord"]["uuid"] = record_id
+    return body
+
+
+WITHOUT_RESULT = [
+    pytest.param(lambda: record([], "PROCESSING"), 504, "", id="not-ready"),
+    pytest.param(lambda: image_record(KEYS[:1]), 502, KEYS[0], id="no-address"),
+    pytest.param(lambda: record([]), 502, "", id="empty"),
+]
+
+
+@pytest.mark.parametrize("body,status,key", WITHOUT_RESULT)
+def test_an_image_that_is_ready_later_is_returned(upstream, client, body, status, key):
+    upstream.answer(with_id(body()))
+    upstream.lookup = (200, with_id(image_record(KEYS[:1], address(KEYS[0]))))
+    answer = client.images.generate(model="flux", prompt="a cat")
+    assert [item.url for item in answer.data] == [address(KEYS[0])]
+    assert upstream.lookups == [(f"/api/results/{RECORD_ID}", API_KEY)]
+    assert len(upstream.posts) == 1
+
+
+@pytest.mark.parametrize("body,status,key", WITHOUT_RESULT)
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        None,
+        (200, {"aiRecord": None}),
+        (200, []),
+        (401, {}),
+        (404, {}),
+        (500, {}),
+    ],
+)
+def test_a_lookup_that_fails_keeps_the_error_and_names_the_record(
+    upstream, client, caplog, body, status, key, lookup
+):
+    upstream.answer(with_id(body()))
+    upstream.lookup = lookup
+    with pytest.raises(openai.APIStatusError) as caught:
+        client.images.generate(model="flux", prompt="a cat")
+    assert caught.value.status_code == status
+    assert f". Record id at 1min.ai: {RECORD_ID}." in caught.value.message
+    assert key in caught.value.message
+    assert len(upstream.lookups) == len(upstream.posts) == 1
+    assert API_KEY not in caught.value.message + caplog.text
+
+
+def test_the_last_answer_about_the_record_counts(upstream):
+    upstream.answer(with_id(record([], "PROCESSING")))
+    upstream.lookup = (200, with_id(record([], "PROCESSING")))
+    assert RECORD_ID in assert_error(image(), 504, "upstream_timeout")["message"]
+    upstream.lookup = (200, with_id(image_record(KEYS[:2])))
+    message = assert_error(image(), 502, "upstream_error")["message"]
+    assert RECORD_ID in message and ", ".join(KEYS[:2]) in message
+    upstream.lookup = (200, with_id(json.loads(json.dumps(RECORD_FAILURE))))
+    message = assert_error(image(), 502, "upstream_error")["message"]
+    assert RECORD_ID in message and "The provider is busy." in message
+
+
+@pytest.mark.parametrize("bad", [None, 7, "", "../users", "a/b", "a?b", "x" * 65])
+def test_an_id_that_does_not_fit_a_path_is_not_used(upstream, bad):
+    upstream.answer(with_id(record([], "PROCESSING"), bad))
+    error = assert_error(image(), 504, "upstream_timeout")
+    assert "Record id" not in error["message"]
+    assert not upstream.lookups
+
+
+def test_an_image_with_an_address_or_a_failure_is_not_looked_up(upstream):
+    upstream.answer(with_id(image_record(KEYS[:1], address(KEYS[0]))))
+    assert image().status_code == 200
+    upstream.answer(with_id(json.loads(json.dumps(RECORD_FAILURE))))
+    assert_error(image(), 502, "upstream_error")
+    assert not upstream.lookups
+
+
+def test_the_key_does_not_follow_a_redirect_of_the_lookup(upstream, monkeypatch):
+    asked: list[dict[str, Any]] = []
+    session = server.get_session()
+    send = session.get
+
+    def get(url: str, **kwargs: Any) -> Any:
+        asked.append(kwargs)
+        return send(url, **kwargs)
+
+    monkeypatch.setattr(session, "get", get)
+    upstream.answer(with_id(record([], "PROCESSING")))
+    upstream.lookup = (302, {})
+    assert_error(image(), 504, "upstream_timeout")
+    assert asked[-1]["allow_redirects"] is False
 
 
 def test_a_signed_address_is_not_logged(upstream, caplog):
