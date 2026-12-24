@@ -2617,7 +2617,10 @@ class _UpstreamEvents:
                 event = ""
             elif line.startswith("event:"):
                 event = line.split(":", 1)[1].strip()
-                self._finished = self._finished or event == "done"
+                if event == "done":
+                    # Nothing follows, and the connection may stay open.
+                    self._finished = True
+                    return
             elif line.startswith("data:"):
                 raw_data = line.split(":", 1)[1].strip()
                 if raw_data == "[DONE]":
@@ -2626,8 +2629,9 @@ class _UpstreamEvents:
                 text = self._text_of_data(event, raw_data)
                 if text:
                     yield text
-            elif len(self._stray) < MAX_STRAY_TEXT:
-                self._stray += line + "\n"
+            else:
+                room = MAX_STRAY_TEXT - len(self._stray)
+                self._stray += (line + "\n")[:room]
         if event == "error":
             # The event came without any data.
             raise self._failure(None)

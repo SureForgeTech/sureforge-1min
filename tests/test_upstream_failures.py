@@ -8,6 +8,7 @@ documentation of 1min.ai where it gives a format.
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -494,6 +495,28 @@ def test_an_answer_that_comes_only_as_a_record_is_streamed(upstream, body):
     items = frames(chat(stream=True))
     assert text_of(items) == "hello"
     assert items[-1] == "[DONE]"
+
+
+def test_a_stream_ends_at_done_even_if_the_connection_stays_open(upstream):
+    upstream.answer(event("content", {"content": "hello"}) + event("done", {}))
+    upstream.hangs = True
+    started = time.monotonic()
+    items = frames(chat(stream=True))
+    assert time.monotonic() - started < 5
+    assert text_of(items) == "hello"
+    assert items[-1] == "[DONE]"
+
+
+def test_the_text_kept_of_a_stream_without_events_is_bounded(monkeypatch):
+    monkeypatch.setattr(server, "MAX_STRAY_TEXT", 10)
+
+    class Response:
+        def iter_lines(self, decode_unicode: bool = False) -> Any:
+            yield from (b"x" * 6, b"y" * 100, b"z")
+
+    events = server._UpstreamEvents(Response(), API_KEY)
+    assert list(events._read()) == []
+    assert events._stray == "xxxxxx\nyyy"
 
 
 @pytest.mark.parametrize("data", ["5", "true", "null", '{"delta": null}', "[1]"])
