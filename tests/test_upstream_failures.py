@@ -290,6 +290,8 @@ def test_a_refused_key_is_never_reported_as_missing_credits(upstream, status):
         "No results. Credits: 5",
         "Not finished. 0 credits were used",
         "The model requires 5 credits and is busy",
+        "This model requires 5 credits, but the provider is busy",
+        "This model requires 5 credits, but only GPT models are busy",
     ],
 )
 def test_a_failure_that_cost_nothing_is_not_missing_credits(upstream, text):
@@ -319,6 +321,7 @@ def test_a_failure_that_cost_nothing_is_not_missing_credits(upstream, text):
         "No available credits left",
         "You have no remaining credits.",
         "The feature requires 1,200 credits, but the team only has 0 credits",
+        "The feature requires 1,200 credits, but the Team only has 17 credits",
         "You have used all of your credits",
         "Credit limit reached",
         "Your credits have run out",
@@ -684,6 +687,18 @@ def test_an_image_without_a_usable_address_is_an_error(upstream, caplog, keys, f
         pytest.param([None, KEYS[0]], ["a", "b"], ["b"], id="empty-result"),
         pytest.param([KEYS[0], None], ["", "b"], None, id="other-place"),
         pytest.param(KEYS[:2], ["a"], None, id="fewer"),
+        pytest.param(
+            ["images/a.png", "x/images/a.png"],
+            ["x/images/a.png"],
+            ["x/images/a.png"],
+            id="longest-key",
+        ),
+        pytest.param(
+            ["images/a.png", "x/images/a.png"],
+            ["x/images/a.png", "y/images/a.png"],
+            ["y/images/a.png", "x/images/a.png"],
+            id="each-its-own",
+        ),
         pytest.param(KEYS[:1], ["a", "b"], None, id="more"),
     ],
 )
@@ -735,6 +750,8 @@ def test_an_image_that_is_ready_later_is_returned(upstream, client, body, status
         None,
         (200, {"aiRecord": None}),
         (200, []),
+        (200, with_id(image_record(KEYS[1:2], address(KEYS[1])), "another-record")),
+        (200, image_record(KEYS[1:2], address(KEYS[1]))),
         (401, {}),
         (404, {}),
         (500, {}),
@@ -758,6 +775,10 @@ def test_the_last_answer_about_the_record_counts(upstream):
     upstream.answer(with_id(record([], "PROCESSING")))
     upstream.lookup = (200, with_id(record([], "PROCESSING")))
     assert RECORD_ID in assert_error(image(), 504, "upstream_timeout")["message"]
+    # The key of the first answer is kept when the lookup lists none.
+    upstream.answer(with_id(image_record(KEYS[:1])))
+    message = assert_error(image(), 504, "upstream_timeout")["message"]
+    assert RECORD_ID in message and f"Storage key: {KEYS[0]}." in message
     upstream.lookup = (200, with_id(image_record(KEYS[:2])))
     message = assert_error(image(), 502, "upstream_error")["message"]
     assert RECORD_ID in message and ", ".join(KEYS[:2]) in message
@@ -1034,3 +1055,73 @@ def test_a_request_that_never_left_may_be_sent_again(upstream, call, monkeypatch
 def test_only_a_connection_never_made_counts_as_not_reached(exc, expected):
     assert server.never_reached(exc) is expected
     assert server.network_failure(exc).may_resend is expected
+
+
+# --- What is left out or lost is named ---
+
+
+def test_images_left_out_are_named_by_the_record(upstream, client, caplog):
+    upstream.answer(with_id(image_record(KEYS, address(KEYS[0]))))
+    raw = client.images.with_raw_response.generate(model="flux", prompt="a cat", n=4)
+    assert [item.url for item in raw.parse().data] == [address(KEYS[0])]
+    assert raw.headers["x-1min-record-id"] == RECORD_ID
+    assert raw.headers["access-control-expose-headers"] == "x-1min-record-id"
+    assert f"1 of 4 images of record {RECORD_ID}" in caplog.text
+    assert KEYS[1] not in caplog.text
+
+
+def test_images_left_out_by_a_lookup_are_named_too(upstream):
+    upstream.answer(with_id(record([], "PROCESSING")))
+    upstream.lookup = (200, with_id(image_record(KEYS[:2], address(KEYS[0]))))
+    response = image()
+    assert response.json["data"] == [{"url": address(KEYS[0])}]
+    assert response.headers["x-1min-record-id"] == RECORD_ID
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        with_id(image_record(KEYS[:1], address(KEYS[0]))),
+        with_id(image_record(KEYS[:2], address(KEYS[0])), "bad id\r\nx: y"),
+    ],
+)
+def test_no_record_is_named_without_need_or_a_usable_id(upstream, body):
+    upstream.answer(body)
+    response = image()
+    assert response.status_code == 200
+    assert "x-1min-record-id" not in response.headers
+
+
+def test_an_unfinished_image_with_an_address_is_not_returned(upstream):
+    body = with_id(image_record(KEYS[:1], address(KEYS[0])))
+    body["aiRecord"]["status"] = "PROCESSING"
+    upstream.answer(body)
+    upstream.lookup = (200, body)
+    message = assert_error(image(), 504, "upstream_timeout")["message"]
+    assert KEYS[0] in message
+    assert "Signature" not in message
+
+
+def test_the_key_of_the_caller_is_removed_from_a_storage_key(upstream):
+    upstream.answer(with_id(image_record([f"images/{API_KEY}.png"])))
+    message = assert_error(image(), 502, "upstream_error")["message"]
+    assert "images/[redacted].png" in message
+    assert API_KEY not in message
+
+
+@pytest.mark.parametrize("how", ["dropped", "timeout", "524"])
+def test_a_lost_image_request_says_that_there_is_no_record_id(
+    upstream, client, monkeypatch, how
+):
+    upstream.answer("", 524 if how == "524" else 200, "application/json")
+    if how == "dropped":
+        upstream.drop_at_once = True
+    elif how == "timeout":
+        send_quickly(monkeypatch)
+        upstream.hangs = True
+    with pytest.raises(openai.APIStatusError, match="no record id") as caught:
+        client.images.generate(model="flux", prompt="a cat")
+    assert caught.value.status_code == (502 if how == "dropped" else 504)
+    assert "charge it twice" in caught.value.message
+    assert len(upstream.posts) == 1
+    assert not upstream.lookups

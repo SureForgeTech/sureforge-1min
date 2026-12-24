@@ -235,6 +235,9 @@ RETRY_STATUS_CODES = {429, 503}
 # 409, a 429 or any 5xx, unless the answer carries this header with "false".
 SHOULD_RETRY_HEADER = "x-should-retry"
 
+# Names the 1min.ai record of an image answer that is not complete.
+RECORD_ID_HEADER = "x-1min-record-id"
+
 
 def _retry_after_seconds(value: str) -> float | None:
     """Read a Retry-After header, which holds a number of seconds or a date.
@@ -1237,7 +1240,7 @@ _NO_CREDITS = re.compile(
     rf"|\bexceed(?:s|ed)? {_CREDITS}\b"
     rf"|\b(?:no|0|zero) {_CREDITS} (?:left|remaining|remain|available)\b"
     rf"|\b(?:have|has) (?:only )?(?:no|0|zero) {_CREDITS}(?=\s*(?:[.,;:!]|$))"
-    r"|\brequires? [\d.,]+ credits?,? but\b"
+    r"|\brequires? [\d.,]+ credits?,? but (?:\w+ ){0,4}only (?:has|have) [\d.,]+ credits?\b"
     rf"|\bused (?:up|all) {_CREDITS}\b"
     r"|^\s*no credits?[\s.!]*$"
     r"|\bcredits? (?:(?:limit|balance|quota) )?(?:(?:is|are|was|has|have|has been|have been) )?"
@@ -2915,14 +2918,22 @@ def image_addresses(record: dict[str, Any]) -> list[str]:
         for index, item in enumerate(results)
         if isinstance(item, str) and item.strip()
     }
-    found: dict[int, str] = {}
-    for index, image in images.items():
-        ending = "/" + image.lstrip("/")
-        if _is_web_address(image):
-            found[index] = image
-            continue
-        for address in addresses:
-            if address and unquote(urlparse(address).path).endswith(ending):
+    found = {index: image for index, image in images.items() if _is_web_address(image)}
+    endings = {
+        index: "/" + image.lstrip("/")
+        for index, image in images.items()
+        if index not in found
+    }
+    for address in addresses:
+        path = unquote(urlparse(address).path) if address else ""
+        # The longest key wins: "x/images/a.png" also ends with "images/a.png".
+        longest = max(
+            (ending for ending in endings.values() if path.endswith(ending)),
+            key=len,
+            default=None,
+        )
+        for index, ending in endings.items():
+            if address and ending == longest and index not in found:
                 found[index] = address
                 break
     if len(addresses) == len(results):
@@ -2931,8 +2942,13 @@ def image_addresses(record: dict[str, Any]) -> list[str]:
             if index not in found and paired and paired not in found.values():
                 found[index] = paired
     if len(found) < len(images):
+        # The keys stay out of the log, because they can hold words of the
+        # prompt. The record lists them.
         logger.warning(
-            "1min.ai gave an address for %d of %d images", len(found), len(images)
+            "1min.ai gave an address for %d of %d images of record %s",
+            len(found),
+            len(images),
+            _record_id({"aiRecord": record}) or "without an id",
         )
     return [found[index] for index in sorted(found)]
 
@@ -2965,8 +2981,8 @@ def fetch_record(record_id: str, api_key: str) -> dict[str, Any] | None:
         api_key: The key of the caller.
 
     Returns:
-        dict[str, Any] | None: The answer, or None when there is no record in
-        it. A lookup that fails must not hide what is already known.
+        dict[str, Any] | None: The answer, or None when it does not hold this
+        record. A lookup that fails must not hide what is already known.
     """
     try:
         response = get_session().get(
@@ -2981,32 +2997,37 @@ def fetch_record(record_id: str, api_key: str) -> dict[str, Any] | None:
         logger.warning("could not look up a record: %s", type(exc).__name__)
         return None
     body = response_json(response) if response.status_code == 200 else None
-    if not _answer_record(body):
+    if _record_id(body) != record_id:
         logger.warning("could not look up a record: status %d", response.status_code)
         return None
     return body
 
 
+def _storage_keys(body: Any) -> list[str]:
+    """Return the storage keys an answer lists, each on one line."""
+    return [
+        " ".join(item.split())[:MAX_ERROR_MESSAGE]
+        for item in _image_results(_answer_record(body))
+        if isinstance(item, str) and item.strip()
+    ]
+
+
 def missing_image(
-    body: dict[str, Any], record_id: str, api_key: str
+    first: dict[str, Any], latest: dict[str, Any], record_id: str, api_key: str
 ) -> UpstreamFailure:
     """Describe an image request that brought no address.
 
     Args:
-        body: The last answer about the record.
+        first: The answer to the request.
+        latest: The last answer about the record.
         record_id: The id of the record, or an empty text.
         api_key: The key of the caller, which is removed from the message.
 
     Returns:
         UpstreamFailure: The failure, with what is needed to find the result.
     """
-    results = _image_results(_answer_record(body))
-    keys = [
-        " ".join(item.split())[:MAX_ERROR_MESSAGE]
-        for item in results
-        if isinstance(item, str) and item.strip()
-    ]
-    if keys and not is_failure(body) and not is_unfinished(body):
+    keys = _storage_keys(latest)
+    if keys and not is_failure(latest) and not is_unfinished(latest):
         logger.error("1min.ai gave no address for an image")
         failure = UpstreamFailure(
             "1min.ai made the image but gave no address to download it from. "
@@ -3015,7 +3036,9 @@ def missing_image(
             "upstream_error",
         )
     else:
-        failure = upstream_failure(body, api_key=api_key)
+        failure = upstream_failure(latest, api_key=api_key)
+    # The lookup can list less than the answer before it.
+    keys = keys or _storage_keys(first)
     if not failure.message.endswith((".", "!", "?")):
         failure.message += "."
     if record_id:
@@ -3079,26 +3102,36 @@ def image_generations() -> tuple[Response, int]:
         )
 
     # Use connection pool session and custom header propagation
-    upstream = post_upstream(
-        "images",
-        feature_api_url() + "?isStreaming=false",
-        json={
-            "type": "IMAGE_GENERATOR",
-            "model": model,
-            "promptObject": {
-                "prompt": prompt,
-                "n": data.get("n", 1),
-                "size": data.get("size", "1024x1024"),
+    try:
+        upstream = post_upstream(
+            "images",
+            feature_api_url() + "?isStreaming=false",
+            json={
+                "type": "IMAGE_GENERATOR",
+                "model": model,
+                "promptObject": {
+                    "prompt": prompt,
+                    "n": data.get("n", 1),
+                    "size": data.get("size", "1024x1024"),
+                },
             },
-        },
-        headers={
-            "API-KEY": api_key,
-            "Content-Type": "application/json",
-            **propagated_headers(),
-        },
-        timeout=180,
-        verify=config.GATEWAY_VERIFY_SSL,
-    )
+            headers={
+                "API-KEY": api_key,
+                "Content-Type": "application/json",
+                **propagated_headers(),
+            },
+            timeout=180,
+            verify=config.GATEWAY_VERIFY_SSL,
+        )
+        # 1min.ai documents a 524 for an image that takes too long.
+        if upstream.status_code == 524:
+            upstream.close()
+            raise requests.Timeout("status 524")
+    except requests.RequestException as exc:
+        failure = network_failure(exc)
+        if not failure.may_resend:
+            failure.message += " There is no record id to find the result by."
+        raise failure from exc
     if upstream.status_code != 200:
         return upstream_error(upstream)
 
@@ -3112,10 +3145,19 @@ def image_generations() -> tuple[Response, int]:
         latest = fetch_record(record_id, api_key) if record_id else None
         urls = finished_image_addresses(latest) if latest else []
         if not urls:
-            raise missing_image(latest or upstream_data, record_id, api_key)
-    return jsonify(
+            raise missing_image(
+                upstream_data, latest or upstream_data, record_id, api_key
+            )
+        upstream_data = latest or upstream_data
+    response = jsonify(
         {"created": int(time.time()), "data": [{"url": url} for url in urls]}
-    ), 200
+    )
+    record_id = _record_id(upstream_data)
+    if record_id and len(urls) < len(_storage_keys(upstream_data)):
+        # The images left out may be charged, and the record lists them.
+        response.headers[RECORD_ID_HEADER] = record_id
+        response.headers["Access-Control-Expose-Headers"] = RECORD_ID_HEADER
+    return response, 200
 
 
 # 6. Application Factory Pattern Refactoring

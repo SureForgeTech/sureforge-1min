@@ -192,7 +192,9 @@ belongs to each key.
   1min.ai does not document how long.
 - 1min.ai can make several images and give the address of one. Its
   documentation shows this for some models, and no way to get the others. Only
-  images with an address are returned, so there can be fewer than `n`.
+  images with an address are returned, so there can be fewer than `n`. The
+  header `x-1min-record-id` then names the record, which lists the storage key
+  of every image.
 - If the answer brings no image with an `http` or `https` address, because it is
   not ready or has none, the gateway asks 1min.ai once more for the record. That
   lookup starts no new image. If it does not help, the answer is a `504` when
@@ -201,7 +203,7 @@ belongs to each key.
   the storage key, if there is one. With your key you can read the record later,
   at `GET https://api.1min.ai/api/results/<record id>`
   ([documentation](https://docs.1min.ai/docs/api/get-result)). A request that
-  times out or loses its connection has no record id to name.
+  times out or loses its connection has no record id, and the message says so.
 - `response_format` can only be `url`. `b64_json` is refused with a `400` before
   anything is sent to 1min.ai.
 
