@@ -11,7 +11,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import openai
 import pytest
+import waitress
 
 import server
 
@@ -52,6 +54,9 @@ class Upstream:
         self.drop_at_once = False
         self.hang = threading.Event()
         self.hangs = False
+        self.decline_first = False
+        self.assets_work = True
+        self.posts: list[str] = []
 
     def answer(self, body: Any, status: int = 200, content_type: str = "") -> None:
         text = body if isinstance(body, str) else json.dumps(body)
@@ -84,6 +89,16 @@ def upstream(monkeypatch):
 
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            state.posts.append(self.path)
+            if self.path.endswith("/assets") and state.assets_work:
+                asset = {"fileContent": {"path": "images/a.png"}}
+                self.send_all(200, "application/json", json.dumps(asset).encode())
+                self.wfile.write(b"0\r\n\r\n")
+                return
+            if state.decline_first and len(state.posts) % 2:
+                self.send_all(429, "application/json", b"{}")
+                self.wfile.write(b"0\r\n\r\n")
+                return
             if state.drop_at_once:
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
@@ -224,7 +239,54 @@ def test_an_error_status_is_kept(upstream):
     assert "Bad prompt" in assert_error(chat(), 422, None)["message"]
     upstream.answer({"error": {"message": "No"}}, 403)
     assert_error(chat(), 401, "invalid_api_key")
-    upstream.answer({"error": {"message": "Insufficient credits"}}, 403)
+    upstream.answer({"error": {"message": "Insufficient credits"}}, 402)
+    assert_error(chat(), 429, "insufficient_quota")
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refused_key_is_never_reported_as_missing_credits(upstream, status):
+    text = "Invalid API key, no credits left were used"
+    upstream.answer({"error": {"message": text}}, status)
+    assert_error(chat(), 401, "invalid_api_key")
+    upstream.answer({"error": {"code": "UNAUTHORIZED", "message": "No credits left"}})
+    assert_error(chat(), 401, "invalid_api_key")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Model is overloaded. No credits were deducted",
+        "Model is overloaded, no credits used.",
+        "Task failed; you have no credits deducted",
+        "Insufficient GPU capacity, credits were refunded",
+        "Not enough capacity; your credits were returned",
+        "No results. Credits: 5",
+    ],
+)
+def test_a_failure_that_cost_nothing_is_not_missing_credits(upstream, text):
+    upstream.answer({"error": {"message": text}})
+    assert text in assert_error(chat(), 502, "upstream_error")["message"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Insufficient credits. No credits were deducted",
+        "Insufficient account credits",
+        "You don't have enough credits",
+        "Not enough credits to run this model",
+        "You are out of credits",
+        "This request exceeds your available credits",
+        "No credits left",
+        "You have no credits.",
+        "No credits",
+        "Your credit balance is too low",
+        "Credit limit exceeded",
+        "Credits have been exhausted",
+    ],
+)
+def test_missing_credits_are_recognised(upstream, text):
+    upstream.answer({"error": {"message": text}})
     assert_error(chat(), 429, "insufficient_quota")
 
 
@@ -336,11 +398,34 @@ def test_an_answer_that_reads_like_an_error_is_still_an_answer(upstream, text):
     assert items[-1] == "[DONE]"
 
 
-def test_a_streamed_answer_is_not_failed_by_a_record_still_processing(upstream):
+@pytest.mark.parametrize("length", [5, 500])
+def test_text_whose_record_is_still_processing_is_not_complete(upstream, length):
     upstream.answer(
-        event("content", {"content": "hello"})
+        event("content", {"content": "x" * length})
         + event("result", record([], "PROCESSING"))
     )
+    response = chat(stream=True)
+    if length == 5:
+        assert_error(response, 504, "upstream_timeout")
+        return
+    items = frames(response)
+    assert items[-1]["error"]["code"] == "upstream_timeout"
+    assert "[DONE]" not in items
+    assert '"finish_reason": "stop"' not in response.get_data(as_text=True)
+
+
+@pytest.mark.parametrize("call", [chat, lambda: chat(stream=True), image])
+def test_a_partial_result_of_a_record_still_processing_is_an_error(upstream, call):
+    upstream.answer(record(["half an ans"], "PROCESSING"))
+    assert_error(call(), 504, "upstream_timeout")
+
+
+@pytest.mark.parametrize(
+    "end", ["", event("result", record([], "PROCESSING")) + event("done", {})]
+)
+def test_text_that_nothing_marks_as_unfinished_is_an_answer(upstream, end):
+    """No "done" is promised, and a "done" is the word of 1min.ai itself."""
+    upstream.answer(event("content", {"content": "hello"}) + end)
     items = frames(chat(stream=True))
     assert text_of(items) == "hello"
     assert items[-1] == "[DONE]"
@@ -377,3 +462,233 @@ def test_a_connection_that_drops_after_the_end_does_not_matter(upstream, end):
     items = frames(chat(stream=True))
     assert text_of(items) == "hello"
     assert items[-1] == "[DONE]"
+
+
+@pytest.mark.parametrize("result", [[None], [""], ["  "], [{}], [None, ""]])
+def test_an_image_result_without_an_address_is_an_error(upstream, result):
+    upstream.answer(record(result))
+    assert_error(image(), 502, "upstream_error")
+
+
+def test_the_images_that_came_are_returned(upstream):
+    upstream.answer(record([None, "https://example.com/a.png", ""]))
+    assert image().json["data"] == [{"url": "https://example.com/a.png"}]
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        5,
+        "x",
+        {"a": 1},
+        [None],
+        ["x"],
+        [{"function": None}],
+        [{"function": {"name": []}}],
+    ],
+)
+def test_malformed_tools_are_refused(upstream, tools):
+    assert_error(chat(tools=tools), 400, "invalid_request_error")
+    assert not upstream.posts
+
+
+@pytest.mark.parametrize("tools", [None, [], [{"function": {"name": "glob"}}]])
+def test_valid_tools_are_accepted(upstream, tools):
+    upstream.answer(record(["hello"]))
+    assert chat(tools=tools).status_code == 200
+
+
+# --- A client that sends a request again must not cause a second charge ---
+
+
+@pytest.fixture
+def client(upstream):
+    """The official client with its default settings, over a real connection."""
+    sockets: dict[Any, Any] = {}
+    gateway = waitress.create_server(server.app, map=sockets, host="127.0.0.1", port=0)
+    stopped = threading.Event()
+
+    def serve() -> None:
+        while not stopped.is_set():
+            gateway.asyncore.loop(timeout=0.01, map=sockets, count=1)
+
+    loop = threading.Thread(target=serve, daemon=True)
+    loop.start()
+    base = f"http://127.0.0.1:{gateway.effective_port}/v1"
+    with openai.OpenAI(api_key=API_KEY, base_url=base) as official:
+        assert official.max_retries == 2
+        yield official
+    stopped.set()
+    loop.join()
+    gateway.task_dispatcher.shutdown()
+    gateway.asyncore.close_all(sockets)
+
+
+def ask(client: Any, stream: bool = False, content: Any = "hi") -> Any:
+    answer = client.chat.completions.create(
+        model="gpt-4o", messages=[{"role": "user", "content": content}], stream=stream
+    )
+    return list(answer) if stream else answer
+
+
+def ask_with_image(client: Any) -> Any:
+    url = "data:image/png;base64,aGk="
+    return ask(client, content=[{"type": "image_url", "image_url": {"url": url}}])
+
+
+BILLED = [
+    pytest.param(ask, id="chat"),
+    pytest.param(lambda client: ask(client, stream=True), id="stream"),
+    pytest.param(
+        lambda client: client.images.generate(model="flux", prompt="a cat"), id="image"
+    ),
+]
+
+
+@pytest.mark.parametrize("call", BILLED)
+@pytest.mark.parametrize(
+    "body,status",
+    [
+        (record([], "PROCESSING"), 200),
+        (RECORD_FAILURE, 200),
+        ({"aiRecord": None}, 200),
+        (record([None]), 200),
+        ({"error": {"message": "insufficient credits"}}, 200),
+        ({"success": False, "error": {"code": "RATE_LIMITED"}}, 200),
+        ({}, 408),
+        ({}, 409),
+        ({"error": {"message": "insufficient credits"}}, 429),
+        ({}, 500),
+        ({}, 502),
+        ({}, 504),
+        ({}, 524),
+    ],
+)
+def test_a_request_that_may_be_charged_is_sent_once(
+    upstream, client, call, body, status
+):
+    if body == record([None]) and call is not BILLED[2].values[0]:
+        # Text of a chat is not an address; only the image is refused.
+        body = record([])
+    upstream.answer(body, status)
+    with pytest.raises(openai.APIStatusError) as caught:
+        call(client)
+    assert len(upstream.posts) == 1
+    headers = caught.value.response.headers
+    assert headers["x-should-retry"] == "false"
+    # Without this a browser hides the header from the client.
+    assert headers["access-control-expose-headers"] == "x-should-retry"
+
+
+@pytest.mark.parametrize("call", BILLED)
+def test_a_dropped_connection_is_not_sent_again_by_the_client(upstream, client, call):
+    upstream.drop_at_once = True
+    with pytest.raises(openai.APIStatusError, match="charge it twice"):
+        call(client)
+    assert len(upstream.posts) == 1
+
+
+@pytest.mark.parametrize("call", BILLED)
+@pytest.mark.parametrize("started", [False, True])
+def test_a_timeout_is_not_sent_again_by_the_client(
+    upstream, client, call, started, monkeypatch
+):
+    session = server.get_session()
+    send = session.send
+
+    def send_quickly(prepared: Any, **kwargs: Any) -> Any:
+        if prepared.method == "POST":
+            kwargs["timeout"] = 0.2
+        return send(prepared, **kwargs)
+
+    monkeypatch.setattr(session, "send", send_quickly)
+    upstream.answer(" " if started else "")
+    upstream.hangs = True
+    with pytest.raises(openai.APIStatusError, match="charge it twice") as caught:
+        call(client)
+    assert caught.value.status_code == 504
+    assert len(upstream.posts) == 1
+
+
+def test_a_failure_after_text_is_not_sent_again_by_the_client(upstream, client):
+    upstream.answer(event("content", {"content": "x" * 500}))
+    upstream.drop_after_body = True
+    with pytest.raises(openai.APIError, match="charge it twice"):
+        ask(client, stream=True)
+    assert len(upstream.posts) == 1
+
+
+def test_an_upload_that_may_have_arrived_is_not_sent_again(upstream, client):
+    upstream.assets_work = False
+    upstream.drop_at_once = True
+    with pytest.raises(openai.APIStatusError):
+        ask_with_image(client)
+    assert len(upstream.posts) == 1
+
+
+def test_a_chat_with_an_image_is_sent_once(upstream, client):
+    upstream.answer(record([], "PROCESSING"))
+    with pytest.raises(openai.APIStatusError):
+        ask_with_image(client)
+    assert len(upstream.posts) == 2
+    assert upstream.posts[0].endswith("/assets")
+
+
+def test_an_unexpected_error_is_not_sent_again(upstream, client, monkeypatch):
+    def fail(_text: str) -> str:
+        raise RuntimeError("a defect of the gateway")
+
+    monkeypatch.setattr(server, "clean_text", fail)
+    upstream.answer(record(["hello"]))
+    with pytest.raises(openai.InternalServerError):
+        ask(client)
+    assert len(upstream.posts) == 1
+
+
+def test_a_decline_does_not_hide_a_later_attempt_that_broke(
+    upstream, client, monkeypatch
+):
+    """The gateway was declined, sent the request again and lost the answer."""
+    monkeypatch.setattr(server.config, "MAX_UPSTREAM_RETRIES", 1)
+    monkeypatch.setattr(server.config, "UPSTREAM_RETRY_BACKOFF_SECONDS", 0.0)
+    upstream.decline_first = True
+    upstream.drop_at_once = True
+    with pytest.raises(openai.RateLimitError):
+        ask(client)
+    assert len(upstream.posts) == 2
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_declined_request_may_be_sent_again(upstream, client, status):
+    upstream.answer({"error": {"message": "Slow down"}}, status)
+    with pytest.raises(openai.APIStatusError):
+        ask(client.with_options(max_retries=1))
+    assert len(upstream.posts) == 2
+
+
+@pytest.mark.parametrize("call", [chat, lambda: chat(stream=True), image])
+def test_a_request_that_never_left_may_be_sent_again(upstream, call, monkeypatch):
+    call()  # Fills the model catalog, which the next lines make unreachable.
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{unused.getsockname()[1]}"
+    monkeypatch.setattr(server.config, "ONE_MIN_API_BASE_URL", base)
+    response = call()
+    error = assert_error(response, 502, "upstream_unreachable")
+    assert "was not sent" in error["message"]
+    assert "x-should-retry" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "exc,expected",
+    [
+        (server.requests.ConnectTimeout(), True),
+        (server.requests.ReadTimeout(), False),
+        (server.requests.ConnectionError("reset"), False),
+        (server.requests.exceptions.SSLError("bad record"), False),
+        (server.requests.exceptions.ChunkedEncodingError(), False),
+    ],
+)
+def test_only_a_connection_never_made_counts_as_not_reached(exc, expected):
+    assert server.never_reached(exc) is expected
+    assert server.network_failure(exc).may_resend is expected

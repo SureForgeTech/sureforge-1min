@@ -226,6 +226,10 @@ def close_session() -> None:
 # have handled the request, and sending it again could bill the caller twice.
 RETRY_STATUS_CODES = {429, 503}
 
+# The official OpenAI clients send a request again on their own after a 408, a
+# 409, a 429 or any 5xx, unless the answer carries this header with "false".
+SHOULD_RETRY_HEADER = "x-should-retry"
+
 
 def _retry_after_seconds(value: str) -> float | None:
     """Read a Retry-After header, which holds a number of seconds or a date.
@@ -385,10 +389,14 @@ def post_upstream(label: str, url: str, **kwargs: Any) -> requests.Response:
         time.sleep(delay)
         try:
             sent_again = get_session().post(url, **kwargs)
-        except requests.RequestException:
+        except requests.RequestException as exc:
             # The upstream may have handled the request, so the decline is a
             # better answer than a broken connection.
             logger.warning("the %s request failed while it was sent again", label)
+            if not never_reached(exc):
+                # The decline is only about the attempt before, so the client
+                # must not take it as a reason to send the request again.
+                response.headers[SHOULD_RETRY_HEADER] = "false"
             break
         response.close()
         response = sent_again
@@ -733,7 +741,7 @@ def error_body(message: str, status: int, code: str | None = None) -> dict[str, 
 
 
 def error_response(
-    message: str, status: int, code: str | None = None
+    message: str, status: int, code: str | None = None, may_resend: bool = True
 ) -> tuple[Response, int]:
     """Build a standard OpenAI-compatible API error response.
 
@@ -741,11 +749,18 @@ def error_response(
         message: Readable error message.
         status: HTTP status code.
         code: Specific error code.
+        may_resend: Whether the client may send the request again on its own.
+            False when that could charge the caller twice.
 
     Returns:
         tuple[Response, int]: Flask response and status code.
     """
-    return jsonify(error_body(message, status, code)), status
+    response = jsonify(error_body(message, status, code))
+    if not may_resend:
+        response.headers[SHOULD_RETRY_HEADER] = "false"
+        # A client in a browser sees the header only when it is named here.
+        response.headers["Access-Control-Expose-Headers"] = SHOULD_RETRY_HEADER
+    return response, status
 
 
 def bearer_key() -> str | None:
@@ -1153,15 +1168,20 @@ def tool_message(tool_call: dict[str, Any]) -> dict[str, Any]:
 class UpstreamFailure(Exception):
     """A request the upstream did not answer, as the client is told about it."""
 
-    def __init__(self, message: str, status: int, code: str | None) -> None:
+    def __init__(
+        self, message: str, status: int, code: str | None, may_resend: bool = False
+    ) -> None:
         """Store the parts of the error response.
 
         Args:
             message: The message for the client.
             status: The HTTP status for the client.
             code: The error code for the client.
+            may_resend: Whether the request was certainly not handled, so that
+                sending it again cannot charge the caller twice.
         """
         super().__init__(message)
+        self.may_resend = may_resend
         self.message = message
         self.status = status
         self.code = code
@@ -1173,21 +1193,36 @@ FAILED_STATES = {"FAILURE", "FAILED"}
 
 # The error codes 1min.ai documents, and what they mean to an OpenAI client.
 UPSTREAM_ERROR_CODES: dict[str, tuple[int, str]] = {
-    "UNAUTHORIZED": (401, "invalid_api_key"),
     "RATE_LIMITED": (429, "rate_limit_exceeded"),
     "INVALID_REQUEST": (400, "invalid_request_error"),
     "PROMPT_OBJECT_VALIDATION_FAILED": (400, "invalid_request_error"),
 }
 
 # 1min.ai does not document how its own API reports missing credits, so the
-# words are looked for. Only the text of a known failure is ever searched.
+# words are looked for. Only the text of a known failure is ever searched. A
+# failure can also say that it cost nothing ("No credits were deducted"), so
+# only phrases that say the credits are missing count.
+_CREDITS = r"(?:(?:of|your|the|more|ai|api|account|team|available|remaining) )*credits?"
 _NO_CREDITS = re.compile(
-    r"\b(insufficient|enough|out of|no|exceed\w*)\b[\w\s]{0,40}\bcredits?\b"
-    r"|\bcredits?\b[\w\s]{0,40}\b(insufficient|not enough|exceeded|exhausted)\b",
+    rf"\binsufficient {_CREDITS}\b"
+    rf"|\b(?:not|cannot|\w+n['\u2019]t) (?:\w+ )?enough {_CREDITS}\b"
+    rf"|\bout of {_CREDITS}\b"
+    rf"|\bexceed(?:s|ed)? {_CREDITS}\b"
+    r"|\bno (?:more )?credits? (?:left|remaining|remain|available)\b"
+    r"|\b(?:have|has) no (?:more )?credits?(?=\s*(?:[.,;:!]|$))"
+    r"|^\s*no credits?[\s.!]*$"
+    r"|\bcredits? (?:(?:limit|balance|quota) )?(?:(?:is|are|was|has been|have been) )?"
+    r"(?:insufficient|not enough|too low|exceeded|exhausted|used up)\b",
     re.IGNORECASE,
 )
 
 MAX_ERROR_MESSAGE = 300
+
+# Also for the reader whose client ignores SHOULD_RETRY_HEADER.
+_MAYBE_CHARGED = (
+    "The request may still be processed and charged; sending it again can "
+    "charge it twice."
+)
 
 
 def _answer_record(body: Any) -> dict[str, Any]:
@@ -1206,6 +1241,14 @@ def is_failure(body: Any) -> bool:
     return isinstance(body, dict) and (
         body.get("success") is False or _answer_state(body) in FAILED_STATES
     )
+
+
+def is_unfinished(body: Any) -> bool:
+    """Tell whether the upstream says that it is still working on the answer.
+
+    1min.ai charges such a request as usual and asks not to send it again.
+    """
+    return _answer_state(body) == "PROCESSING"
 
 
 def _failure_details(body: Any) -> tuple[str, str]:
@@ -1265,18 +1308,22 @@ def upstream_failure(
     failed = status_code >= 400
 
     status, code = status_code, None
-    if _NO_CREDITS.search(f"{upstream_code} {detail}".replace("_", " ")):
+    if status_code in {401, 403} or (
+        not failed and upstream_code.upper() == "UNAUTHORIZED"
+    ):
+        status, code, detail = 401, "invalid_api_key", ""
+    elif any(
+        _NO_CREDITS.search(text) for text in (upstream_code.replace("_", " "), detail)
+    ):
         # The status and the code OpenAI uses for an account without credit.
         status, code = 429, "insufficient_quota"
-    elif status_code in {401, 403}:
-        status, code, detail = 401, "invalid_api_key", ""
     elif status_code == 429:
         code = "rate_limit_exceeded"
     elif not failed and upstream_code.upper() in UPSTREAM_ERROR_CODES:
         status, code = UPSTREAM_ERROR_CODES[upstream_code.upper()]
-    elif not failed and not detail and _answer_state(body) == "PROCESSING":
+    elif not failed and not detail and is_unfinished(body):
         status, code = 504, "upstream_timeout"
-        detail = "the answer was not ready in time and may still be processed"
+        detail = f"the answer was not ready in time. {_MAYBE_CHARGED}"
     elif not failed:
         status, code = 502, "upstream_error"
         detail = detail or "the answer holds no result"
@@ -1287,7 +1334,32 @@ def upstream_failure(
     if code == "invalid_api_key":
         return UpstreamFailure("Invalid Authentication", status, code)
     prefix = f"1min.ai API error ({status_code})" if failed else "1min.ai API error"
-    return UpstreamFailure(f"{prefix}: {detail}" if detail else prefix, status, code)
+    return UpstreamFailure(
+        f"{prefix}: {detail}" if detail else prefix,
+        status,
+        code,
+        # Only a declined request was not handled. A failure inside an HTTP 200
+        # answer, or any other status, can come after the work was charged.
+        may_resend=status_code in RETRY_STATUS_CODES and code != "insufficient_quota",
+    )
+
+
+def never_reached(exc: requests.RequestException) -> bool:
+    """Tell whether a request certainly never reached the upstream.
+
+    That is so only when no connection was made. A connection that broke or
+    timed out later may have carried the request.
+
+    Args:
+        exc: The exception of the client library.
+
+    Returns:
+        bool: True when nothing was sent.
+    """
+    return isinstance(exc, requests.ConnectTimeout) or any(
+        isinstance(getattr(arg, "reason", None), urllib3.exceptions.NewConnectionError)
+        for arg in exc.args
+    )
 
 
 def network_failure(exc: requests.RequestException) -> UpstreamFailure:
@@ -1303,6 +1375,13 @@ def network_failure(exc: requests.RequestException) -> UpstreamFailure:
         UpstreamFailure: The failure, ready to be raised or returned.
     """
     logger.error("the connection to 1min.ai failed: %s", type(exc).__name__)
+    if never_reached(exc):
+        return UpstreamFailure(
+            "1min.ai could not be reached; the request was not sent.",
+            502,
+            "upstream_unreachable",
+            may_resend=True,
+        )
     # A timeout while a stream is read is reported as a connection error that
     # carries the timeout.
     timed_out = isinstance(exc, requests.Timeout) or any(
@@ -1310,10 +1389,14 @@ def network_failure(exc: requests.RequestException) -> UpstreamFailure:
     )
     if timed_out:
         return UpstreamFailure(
-            "1min.ai did not answer in time.", 504, "upstream_timeout"
+            f"1min.ai did not answer in time. {_MAYBE_CHARGED}",
+            504,
+            "upstream_timeout",
         )
     return UpstreamFailure(
-        "The connection to 1min.ai failed.", 502, "upstream_unreachable"
+        f"The connection to 1min.ai failed. {_MAYBE_CHARGED}",
+        502,
+        "upstream_unreachable",
     )
 
 
@@ -1329,7 +1412,10 @@ def upstream_error(response: requests.Response) -> tuple[Response, int]:
     failure = upstream_failure(
         response_json(response), response.status_code, bearer_key() or ""
     )
-    return error_response(failure.message, failure.status, failure.code)
+    may_resend = (
+        failure.may_resend and response.headers.get(SHOULD_RETRY_HEADER) != "false"
+    )
+    return error_response(failure.message, failure.status, failure.code, may_resend)
 
 
 def response_json(response: requests.Response) -> dict[str, Any] | None:
@@ -1718,6 +1804,33 @@ def validate_messages(messages: Any) -> tuple[Response, int] | None:
     return None
 
 
+def validate_tools(tools: Any) -> tuple[Response, int] | None:
+    """Verify the parts of the tool declarations that the gateway reads.
+
+    Args:
+        tools: The tools of the request.
+
+    Returns:
+        tuple[Response, int] | None: Error response if invalid, else None.
+    """
+    if tools is None:
+        return None
+    if not isinstance(tools, list):
+        return error_response("tools must be an array.", 400, "invalid_request_error")
+    for index, tool in enumerate(tools):
+        function = tool.get("function", {}) if isinstance(tool, dict) else None
+        if not isinstance(function, dict) or not isinstance(
+            function.get("name", ""), str
+        ):
+            return error_response(
+                f"Tool at index {index} must be an object whose function is an "
+                "object with a text name.",
+                400,
+                "invalid_request_error",
+            )
+    return None
+
+
 def decode_data_image(image_url: str) -> BytesIO | tuple[Response, int]:
     """Decode local inline base64 image data payload.
 
@@ -1872,6 +1985,10 @@ def build_payload(
     """
     messages = data.get("messages") or []
     validation = validate_messages(messages)
+    if validation is not None:
+        return validation
+
+    validation = validate_tools(data.get("tools"))
     if validation is not None:
         return validation
 
@@ -2266,7 +2383,11 @@ def chat_completions() -> tuple[Response, int] | Response:
         return upstream_error(upstream)
 
     upstream_data = response_json(upstream)
-    if upstream_data is None or is_failure(upstream_data):
+    if (
+        upstream_data is None
+        or is_failure(upstream_data)
+        or is_unfinished(upstream_data)
+    ):
         return upstream_error(upstream)
     raw_text = extract_result_text(upstream_data)
     if raw_text is None:
@@ -2415,6 +2536,11 @@ class _UpstreamEvents:
     The documented events are ``content``, ``result`` (the whole record),
     ``done`` and ``error``. An iteration ends normally only when the upstream
     gave an answer; everything else raises an UpstreamFailure.
+
+    1min.ai does not say that every stream ends with ``result`` and ``done``,
+    so text whose stream closes in good order without them counts as an answer:
+    nothing tells it apart from one that was cut off. Text without a ``done``
+    does not count when the record says that the answer is still being written.
     """
 
     def __init__(self, upstream: requests.Response, api_key: str) -> None:
@@ -2453,6 +2579,8 @@ class _UpstreamEvents:
                 raise network_failure(exc) from exc
         if not self._has_text:
             yield from self._text_of_record()
+        elif not self._finished and is_unfinished(self._record):
+            raise self._failure(self._record)
 
     def _read(self) -> Generator[str, None, None]:
         """Yield the text of the content events."""
@@ -2514,7 +2642,9 @@ class _UpstreamEvents:
             except json.JSONDecodeError:
                 record = None
         text = None
-        if isinstance(record, dict) and not is_failure(record):
+        if isinstance(record, dict) and not (
+            is_failure(record) or is_unfinished(record)
+        ):
             text = extract_result_text(record)
         if text:
             yield text
@@ -2769,13 +2899,20 @@ def image_generations() -> tuple[Response, int]:
         return upstream_error(upstream)
 
     upstream_data = response_json(upstream)
-    if upstream_data is None or is_failure(upstream_data):
+    if (
+        upstream_data is None
+        or is_failure(upstream_data)
+        or is_unfinished(upstream_data)
+    ):
         return upstream_error(upstream)
     try:
         urls = upstream_data["aiRecord"]["aiRecordDetail"]["resultObject"]
     except (KeyError, TypeError):
         return upstream_error(upstream)
-    if not isinstance(urls, list) or not urls:
+    if not isinstance(urls, list):
+        return upstream_error(upstream)
+    urls = [url for url in urls if isinstance(url, str) and url.strip()]
+    if not urls:
         return upstream_error(upstream)
     return jsonify(
         {"created": int(time.time()), "data": [{"url": url} for url in urls]}
@@ -2860,7 +2997,7 @@ def create_app() -> Flask:
     @app.errorhandler(UpstreamFailure)
     def handle_upstream_failure(exc: UpstreamFailure) -> tuple[Response, int]:
         """Answer a request the upstream failed."""
-        return error_response(exc.message, exc.status, exc.code)
+        return error_response(exc.message, exc.status, exc.code, exc.may_resend)
 
     @app.errorhandler(requests.RequestException)
     def handle_network_failure(
@@ -2879,7 +3016,10 @@ def create_app() -> Flask:
         # carry internals (paths, upstream bodies), so the client gets the
         # standard reason phrase for the status only.
         message = HTTP_STATUS_CODES.get(status_code, "Internal Server Error")
-        return error_response(message, status_code, "server_error")
+        # The error may have come after 1min.ai had charged the request.
+        return error_response(
+            message, status_code, "server_error", may_resend=status_code < 500
+        )
 
     app.register_blueprint(bp)
     return app
