@@ -553,6 +553,121 @@ def test_the_images_that_came_are_returned(upstream):
     assert image().json["data"] == [{"url": "https://example.com/a.png"}]
 
 
+# --- The address of an image, in the shapes the documentation shows ---
+
+STORE = "https://s3.us-east-1.amazonaws.com/asset.1min.ai/"
+KEYS = [f"development/images/2025_10_27_15_43_26_{n}.webp" for n in range(4)]
+
+
+def address(key: str) -> str:
+    return f"{STORE}{key}?X-Amz-Expires=604800&X-Amz-Signature=not-real"
+
+
+def image_record(keys: Any, *address_field: Any) -> dict[str, Any]:
+    body = record(keys)
+    if address_field:
+        body["aiRecord"]["temporaryUrl"] = address_field[0]
+    return body
+
+
+@pytest.mark.parametrize(
+    "keys,field,expected",
+    [
+        pytest.param(KEYS[:1], address(KEYS[0]), KEYS[:1], id="one"),
+        pytest.param(KEYS[:2], address(KEYS[0]), KEYS[:1], id="two-one-address"),
+        pytest.param(KEYS, address(KEYS[0]), KEYS[:1], id="four-one-address"),
+        pytest.param(KEYS[:2], address(KEYS[1]), KEYS[1:2], id="address-of-second"),
+        pytest.param(KEYS[:2], [address(k) for k in KEYS[:2]], KEYS[:2], id="list"),
+        pytest.param(
+            KEYS[:3], [address(k) for k in KEYS[2::-1]], KEYS[:3], id="other-order"
+        ),
+        pytest.param(
+            KEYS[:3], [address(KEYS[2]), None, "x"], KEYS[2:3], id="gaps-in-list"
+        ),
+    ],
+)
+def test_an_image_comes_with_its_own_address(upstream, client, keys, field, expected):
+    upstream.answer(image_record(keys, field))
+    answer = client.images.generate(model="flux", prompt="a cat", n=len(keys))
+    assert [item.url for item in answer.data] == [address(key) for key in expected]
+
+
+def test_the_address_of_the_result_api_is_returned(upstream):
+    key = "images/2024 09 30.webp"
+    url = "https://storage.1min.ai/images/2024%2009%2030.webp?X-Amz-Signature=x"
+    upstream.answer(image_record([key], url))
+    assert image().json["data"] == [{"url": url}]
+
+
+def test_a_result_that_is_an_address_itself_is_returned(upstream):
+    url = "https://api.1min.ai/assets/output_uncropped.png"
+    upstream.answer(image_record([url], url))
+    assert image().json["data"] == [{"url": url}]
+
+
+def test_one_image_and_one_address_belong_together(upstream):
+    upstream.answer(image_record(KEYS[:1], address("images/other-name.png")))
+    assert image().json["data"] == [{"url": address("images/other-name.png")}]
+
+
+@pytest.mark.parametrize(
+    "keys,field",
+    [
+        pytest.param(KEYS[:1], (), id="no-field"),
+        pytest.param(KEYS[:1], ("",), id="empty"),
+        pytest.param(KEYS[:1], (None,), id="null"),
+        pytest.param(KEYS[:1], ([],), id="empty-list"),
+        pytest.param(KEYS[:1], ({"url": address(KEYS[0])},), id="object"),
+        pytest.param(KEYS[:1], (KEYS[0],), id="key"),
+        pytest.param(KEYS[:1], ("ftp://example.com/" + KEYS[0],), id="ftp"),
+        pytest.param(KEYS[:1], ("file:///" + KEYS[0],), id="file"),
+        pytest.param(KEYS[:1], ("javascript:alert(1)",), id="script"),
+        pytest.param(KEYS[:1], ("https:///" + KEYS[0],), id="no-host"),
+        pytest.param(KEYS[:1], ("https://[/" + KEYS[0],), id="malformed"),
+        pytest.param(KEYS[:1], (address(KEYS[0]) + "\nx",), id="line-break"),
+        pytest.param(KEYS[:2], (address("images/unknown.png"),), id="whose"),
+        pytest.param(
+            KEYS[:2], ([address("images/a.png"), address("images/b.png")],), id="whose2"
+        ),
+        pytest.param(["ftp://example.com/a.png"], (), id="ftp-result"),
+    ],
+)
+def test_an_image_without_a_usable_address_is_an_error(upstream, caplog, keys, field):
+    upstream.answer(image_record(keys, *field))
+    response = image()
+    error = assert_error(response, 502, "upstream_error")
+    assert "no address" in error["message"]
+    assert response.headers["x-should-retry"] == "false"
+    assert keys[0] not in response.get_data(as_text=True) + caplog.text
+
+
+def test_a_signed_address_is_not_logged(upstream, caplog):
+    upstream.answer(image_record(KEYS[:2], address(KEYS[0])))
+    assert image().status_code == 200
+    assert "1 of 2 images" in caplog.text
+    assert "Signature" not in caplog.text
+
+
+@pytest.mark.parametrize("value", ["b64_json", "png", 5])
+def test_another_response_format_is_refused_before_it_costs(upstream, value):
+    upstream.answer(image_record(KEYS[:1], address(KEYS[0])))
+    error = assert_error(image(response_format=value), 400, "invalid_request_error")
+    assert "response_format" in error["message"]
+    assert not upstream.posts
+
+
+@pytest.mark.parametrize("value", [None, "url"])
+def test_the_url_response_format_is_accepted(upstream, value):
+    upstream.answer(image_record(KEYS[:1], address(KEYS[0])))
+    assert image(response_format=value).json["data"] == [{"url": address(KEYS[0])}]
+
+
+def test_the_official_client_is_told_that_base64_is_not_available(upstream, client):
+    with pytest.raises(openai.BadRequestError, match="response_format"):
+        client.images.generate(model="flux", prompt="a cat", response_format="b64_json")
+    assert not upstream.posts
+
+
 @pytest.mark.parametrize(
     "tools",
     [

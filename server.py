@@ -19,7 +19,7 @@ import ipaddress
 from importlib import metadata
 from io import BytesIO
 from typing import Any, Generator, Iterator
-from urllib.parse import urlparse, urljoin
+from urllib.parse import unquote, urlparse, urljoin
 
 import requests
 import urllib3
@@ -2859,6 +2859,66 @@ def _stream_body(
     yield "data: [DONE]\n\n"
 
 
+def _is_web_address(value: str) -> bool:
+    """Tell whether a value is an http or https address."""
+    if _URL_FORBIDDEN_CHARS.search(value):
+        return False
+    try:
+        parts = urlparse(value)
+        return parts.scheme in {"http", "https"} and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
+def image_addresses(record: dict[str, Any]) -> list[str]:
+    """Return the download addresses of the images of a record.
+
+    ``resultObject`` lists the images by storage key, which cannot be
+    downloaded. ``temporaryUrl`` holds the address of one image as text, or a
+    list of addresses. An address belongs to the image whose key its path ends
+    with. The documentation shows several images with the address of the first
+    one only, so there can be fewer addresses than images.
+
+    Args:
+        record: The aiRecord of a finished request.
+
+    Returns:
+        list[str]: The addresses, in the order of the images. An image without
+        an address is left out.
+    """
+    detail = record.get("aiRecordDetail")
+    results = detail.get("resultObject") if isinstance(detail, dict) else None
+    if not isinstance(results, list):
+        return []
+    images = [item for item in results if isinstance(item, str) and item.strip()]
+    given = record.get("temporaryUrl")
+    addresses = [
+        item
+        for item in (given if isinstance(given, list) else [given])
+        if isinstance(item, str) and _is_web_address(item)
+    ]
+    found = []
+    for image in images:
+        ending = "/" + image.strip().lstrip("/")
+        matches = [
+            address
+            for address in addresses
+            if unquote(urlparse(address).path).endswith(ending)
+        ]
+        if _is_web_address(image):
+            found.append(image)
+        elif matches:
+            found.append(matches[0])
+        elif len(images) == len(addresses) == 1:
+            # One image and one address can only belong together.
+            found.append(addresses[0])
+    if len(found) < len(images):
+        logger.warning(
+            "1min.ai gave an address for %d of %d images", len(found), len(images)
+        )
+    return found
+
+
 @bp.route("/v1/images/generations", methods=["POST", "OPTIONS"])
 def image_generations() -> tuple[Response, int]:
     """OpenAI-compatible image generation proxy endpoint.
@@ -2883,6 +2943,15 @@ def image_generations() -> tuple[Response, int]:
     prompt = data.get("prompt")
     if not prompt:
         return error_response("No prompt provided.", 400, "invalid_request_error")
+    if data.get("response_format") not in (None, "url"):
+        # Refused before anything is charged: a client that asks for base64
+        # data would find an empty field.
+        return error_response(
+            "response_format must be url: this gateway returns the address of an "
+            "image, not its data.",
+            400,
+            "invalid_request_error",
+        )
 
     model = data.get("model", config.DEFAULT_IMAGE_MODEL)
     validation = validate_model(model)
@@ -2933,15 +3002,20 @@ def image_generations() -> tuple[Response, int]:
         or is_unfinished(upstream_data)
     ):
         return upstream_error(upstream)
-    try:
-        urls = upstream_data["aiRecord"]["aiRecordDetail"]["resultObject"]
-    except (KeyError, TypeError):
-        return upstream_error(upstream)
-    if not isinstance(urls, list):
-        return upstream_error(upstream)
-    urls = [url for url in urls if isinstance(url, str) and url.strip()]
+    record = _answer_record(upstream_data)
+    urls = image_addresses(record)
     if not urls:
-        return upstream_error(upstream)
+        detail = record.get("aiRecordDetail")
+        if not isinstance(detail, dict) or not detail.get("resultObject"):
+            return upstream_error(upstream)
+        logger.error("1min.ai gave no address for an image")
+        return error_response(
+            "1min.ai returned no address to download the image from. The request "
+            "may have been charged.",
+            502,
+            "upstream_error",
+            may_resend=False,
+        )
     return jsonify(
         {"created": int(time.time()), "data": [{"url": url} for url in urls]}
     ), 200

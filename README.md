@@ -181,6 +181,24 @@ tool-call-shaped text patterns and converts those into OpenAI-compatible
 This is intentionally conservative. It should not be treated as a
 guarantee of native tool calling support from every model.
 
+## Images
+
+`POST /v1/images/generations` returns the download address of each image in
+`url`. 1min.ai lists the images of an answer by storage key and gives the
+address separately, in `temporaryUrl`; the gateway returns the address that
+belongs to each key.
+
+- The address is signed and valid for a limited time, so save the image soon.
+  1min.ai does not document how long.
+- 1min.ai can make several images and give the address of one. Its
+  documentation shows this for some models, and no way to get the others. Only
+  images with an address are returned, so there can be fewer than `n`.
+- If no image has an `http` or `https` address, the answer is a `502` with the
+  code `upstream_error`. The images may have been charged. The documentation of
+  1min.ai shows answers of the Ideogram models without an address.
+- `response_format` can only be `url`. `b64_json` is refused with a `400` before
+  anything is sent to 1min.ai.
+
 ## Security
 
 - API keys are read from request `Authorization: Bearer ...` headers.

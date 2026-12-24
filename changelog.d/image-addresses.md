@@ -1,0 +1,2 @@
+- [FIX] An image request returns the address to download each image from, which 1min.ai gives in `temporaryUrl`, instead of a storage key that is not an address. An answer without an address is a `502`.
+- [FIX] An image request with `response_format: b64_json` is refused with a `400` instead of being answered without the data the client asked for.
