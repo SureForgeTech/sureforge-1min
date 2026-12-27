@@ -27,8 +27,11 @@ Or run it with Python 3.11 or later, from the same directory:
 python3 -m venv .venv
 . .venv/bin/activate
 pip install .
-HOST=127.0.0.1 one-min-ai-gateway
+sureforge-1min
 ```
+
+The command is installed as `sureforge-1min`. The name the project started
+with, `one-min-ai-gateway`, is installed as well and still works.
 
 Then, in another terminal:
 
@@ -63,16 +66,15 @@ The gateway does not store API keys.
 
 ### Who can reach it
 
-By default the gateway listens on all network interfaces (`HOST=0.0.0.0`),
+By default the gateway listens on this computer only (`HOST=127.0.0.1`),
 has no login of its own and allows browser requests from any site
 (`CORS_ALLOW_ORIGIN=*`). A caller needs a 1min.ai key to get an answer, but
 `/healthz` and `/v1/models` need none. The traffic is plain HTTP, so on a
 network the keys can be read on the way.
 
-The commands above accept connections from your own computer only. In a
-container, leave `HOST` alone and limit the published port, as
-`-p 127.0.0.1:5001:5001` does. To serve other machines, put a proxy with TLS in
-front.
+Set `HOST` to another address to serve other machines; put a proxy with TLS in
+front of it. In a container the image sets `HOST=0.0.0.0` for itself, so
+limit the published port, as `-p 127.0.0.1:5001:5001` does.
 
 Docker Compose publishes the port on all interfaces and starts the container
 again after a reboot. To limit it to your own computer:
@@ -86,7 +88,7 @@ ONE_MIN_GATEWAY_PORT=127.0.0.1:5001 docker compose up -d --build
 The gateway reads its settings from environment variables:
 
 - `PORT`: listen port inside the container, default `5001`
-- `HOST`: listen host, default `0.0.0.0`
+- `HOST`: listen host, default `127.0.0.1` (this computer only)
 - `CATALOG_TTL_SECONDS`: model catalog cache TTL in seconds, default `300`
 - `MAX_UPSTREAM_RETRIES`: how many times a request the upstream declined with 429 or 503 is sent again, default `2`, at most `10`
 - `UPSTREAM_RETRY_BACKOFF_SECONDS`: the wait before the first retry, which doubles with every attempt unless the upstream asks for a longer one, default `0.25`, at most `60`
@@ -105,6 +107,12 @@ The gateway reads its settings from environment variables:
 - `GATEWAY_POOL_SIZE`: maximum connection pool size inside HTTP persistent adapters, default `20`
 - `GATEWAY_POOL_CONNECTIONS`: persistent pool connections count inside HTTP persistent adapters, default `20`
 - `PROPAGATE_HEADERS`: comma-separated list of HTTP request headers to forward from incoming clients to upstream 1min.ai (e.g. `X-Gateway-Trace,X-Client-Id`), default `""`
+
+The gateway writes no settings, no data and no log files. The settings are
+the environment variables above, the copy of the model catalog stays in
+memory, and the logs go to the standard error output of the process: the
+terminal, or the log of the service that runs it. Nothing is written into
+the folder the program is installed in.
 
 ## OpenCode
 

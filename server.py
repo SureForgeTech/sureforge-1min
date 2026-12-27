@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import socket
+import sys
 import re
 import threading
 import time
@@ -117,7 +118,9 @@ class GatewayConfig:
     MAX_REQUEST_BYTES: int = int(os.getenv("MAX_REQUEST_BYTES", str(32 * 1024 * 1024)))
     CORS_ALLOW_ORIGIN: str = os.getenv("CORS_ALLOW_ORIGIN", "*")
     PORT: int = 5001
-    HOST: str = os.getenv("HOST", "0.0.0.0")
+    # The gateway answers on this computer only, unless the user asks for
+    # more with the HOST setting.
+    HOST: str = os.getenv("HOST", "127.0.0.1")
     WAITRESS_THREADS: int = 8
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
     GATEWAY_POOL_SIZE: int = int(os.getenv("GATEWAY_POOL_SIZE", "20"))
@@ -3057,9 +3060,49 @@ def create_app() -> Flask:
 app = create_app()
 
 
-# 15. CLI Entrypoint Script (one-min-ai-gateway)
-def main() -> None:
-    """CLI entrypoint function for running the gateway."""
+# 15. CLI Entrypoint Script (sureforge-1min, one-min-ai-gateway)
+HELP_TEXT = """\
+Usage: {prog} [options]
+
+Serve the 1min.ai gateway of SureForge on {host}:{port}. The command is
+installed as sureforge-1min; the older name one-min-ai-gateway still works.
+
+Options:
+  --version   print the version of the package and exit
+  --help      print this text and exit
+
+Endpoints:
+  GET  /healthz
+  GET  /v1/models
+  POST /v1/chat/completions
+  POST /v1/images/generations
+
+The settings are read from the environment (HOST, PORT, LOG_LEVEL and the
+others of the README). The gateway keeps no settings, data or log files: the
+logs go to the standard error output, and the keys are never written down.
+"""
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run the gateway, or answer --version and --help.
+
+    Args:
+        argv: The arguments to read. The arguments of the process are read
+            when it is None.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--version" in args:
+        print(gateway_version())
+        return
+    if "--help" in args or "-h" in args:
+        print(
+            HELP_TEXT.format(
+                prog=os.path.basename(sys.argv[0]) or "sureforge-1min",
+                host=config.HOST,
+                port=config.PORT,
+            )
+        )
+        return
     logger.info(
         "one-min-ai-gateway starting on %s:%s via CLI", config.HOST, config.PORT
     )

@@ -3,7 +3,8 @@ FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb
 WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HOST=0.0.0.0
 
 COPY requirements-container.txt /app/
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-container.txt

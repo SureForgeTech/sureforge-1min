@@ -1,0 +1,3 @@
+- [FEATURE] Add the command `sureforge-1min`, which answers `--version` with the package version and `--help` with plain text, both without settings, network or account, so the program can be installed from a package.
+- [SECURITY] The gateway listens on this computer only by default (`HOST=127.0.0.1`); set `HOST` to serve other machines.
+- [INTERNAL] Add `docs/releasing.md`, which tells how to choose the version, build, check and publish a release.

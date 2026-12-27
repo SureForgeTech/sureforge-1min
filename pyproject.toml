@@ -30,6 +30,8 @@ test = [
 
 [project.scripts]
 one-min-ai-gateway = "server:main"
+# The name the package is installed under. The one above still works.
+sureforge-1min = "server:main"
 
 [tool.setuptools]
 py-modules = ["server"]
