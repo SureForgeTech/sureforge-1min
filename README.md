@@ -1,5 +1,11 @@
 # one-min-ai-gateway
 
+> **This project is no longer maintained (December 2026).** The repository is
+> kept read-only, so the code stays available under its Apache-2.0 license, but
+> it gets no fixes, security updates or support. By default the program listens
+> on every network interface and asks callers for no password: if you still run
+> it, keep it on your own computer only, as the commands below do.
+
 OpenAI-compatible gateway for [1min.ai](https://1min.ai/).
 
 1min.ai exposes a feature-oriented API. This gateway provides a small
